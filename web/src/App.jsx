@@ -11,6 +11,7 @@ import InventoryPage from './pages/InventoryPage';
 
 const LandlordsPage = lazy(() => import('./pages/LandlordsPage'));
 const CustomersPage = lazy(() => import('./pages/CustomersPage'));
+const MapPage = lazy(() => import('./pages/MapPage'));
 const CommissionsPage = lazy(() => import('./pages/CommissionsPage'));
 const SheetsPage = lazy(() => import('./pages/SheetsPage'));
 const StoragePage = lazy(() => import('./pages/StoragePage'));
@@ -50,6 +51,7 @@ export default function App() {
                     <Route path="/dang-ky-tim-phong" element={<LeadCapturePage />} />
                     <Route element={<Layout />}>
                       <Route path="/" element={<InventoryPage />} />
+                      <Route path="/map" element={<MapPage />} />
                       <Route
                         path="/customers"
                         element={

@@ -46,6 +46,22 @@ export const api = {
     const qs = params.toString();
     return request(`/api/rooms${qs ? `?${qs}` : ''}`);
   },
+  getMapRooms: (filters = {}) => {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') params.set(k, v);
+    });
+    const qs = params.toString();
+    return request(`/api/rooms/map${qs ? `?${qs}` : ''}`);
+  },
+  getRoomsByIds: (ids = []) => {
+    const cleanIds = ids
+      .map((id) => Number(id))
+      .filter((id) => Number.isInteger(id) && id > 0)
+      .slice(0, 60);
+    if (cleanIds.length === 0) return Promise.resolve([]);
+    return request(`/api/rooms?ids=${cleanIds.join(',')}&limit=60`);
+  },
   getRoomStats: () => request('/api/rooms/stats'),
   getRoom: (id) => request(`/api/rooms/${id}`),
   createRoom: (payload) => request('/api/rooms', { method: 'POST', body: JSON.stringify(payload) }),
@@ -53,6 +69,8 @@ export const api = {
     request(`/api/rooms/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   updateRoomStatus: (id, status) =>
     request(`/api/rooms/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+  updateRoomLocation: (id, payload) =>
+    request(`/api/rooms/${id}/location`, { method: 'PATCH', body: JSON.stringify(payload) }),
   bulkUpdateRoomStatus: (ids, status) =>
     request('/api/rooms/bulk-status', { method: 'PATCH', body: JSON.stringify({ ids, status }) }),
   deleteRoom: (id) => request(`/api/rooms/${id}`, { method: 'DELETE' }),

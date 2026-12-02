@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Plus,
   Search,
   Send,
   LayoutGrid,
   List,
+  Map as MapIcon,
   FolderOpen,
   Image as ImageIcon,
   RotateCcw,
@@ -267,6 +268,21 @@ export default function InventoryPage() {
               <LayoutGrid className="w-4 h-4" />
             </button>
           </div>
+
+          <Link
+            to={`/map${(() => {
+              const qs = new URLSearchParams();
+              if (filters.district) qs.set('district', filters.district);
+              if (filters.status) qs.set('status', filters.status);
+              const s = qs.toString();
+              return s ? `?${s}` : '';
+            })()}`}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium shadow-xs transition-colors"
+            title="Xem phòng trên bản đồ Hà Nội"
+          >
+            <MapIcon className="w-4 h-4 text-[#0D6E6E]" />
+            <span>Bản đồ</span>
+          </Link>
 
           <button
             type="button"

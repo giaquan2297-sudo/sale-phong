@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import {
   Building2,
+  Map as MapIcon,
   Users,
   UserCheck,
   CircleDollarSign,
@@ -36,6 +37,7 @@ export default function Layout() {
   if (isAdmin) {
     navItems = [
       { to: '/', label: 'Bảng hàng', icon: Building2, end: true },
+      { to: '/map', label: 'Bản đồ phòng', icon: MapIcon },
       { to: '/customers', label: 'Bảng khách hàng', icon: UserCheck },
       { to: '/nhu-cau', label: 'Biểu mẫu gửi khách', icon: ClipboardList },
       { to: '/landlords', label: 'Chủ nhà', icon: Users },
@@ -45,9 +47,10 @@ export default function Layout() {
       { to: '/settings', label: 'Cài đặt', icon: Settings },
     ];
   } else if (isUser) {
-    // Tài khoản Sale / Môi giới: CHỈ nhìn thấy Bảng hàng, Bảng khách hàng, Biểu mẫu gửi khách
+    // Tài khoản Sale / Môi giới: CHỈ nhìn thấy Bảng hàng, Bản đồ phòng, Bảng khách hàng, Biểu mẫu gửi khách
     navItems = [
       { to: '/', label: 'Bảng hàng', icon: Building2, end: true },
+      { to: '/map', label: 'Bản đồ phòng', icon: MapIcon },
       { to: '/customers', label: 'Bảng khách hàng', icon: UserCheck },
       { to: '/nhu-cau', label: 'Biểu mẫu gửi khách', icon: ClipboardList },
     ];
@@ -55,6 +58,7 @@ export default function Layout() {
     // Guest
     navItems = [
       { to: '/', label: 'Bảng hàng phòng trống', icon: Building2, end: true },
+      { to: '/map', label: 'Bản đồ phòng', icon: MapIcon },
       { to: '/nhu-cau', label: 'Đăng ký tìm phòng', icon: ClipboardList },
     ];
   }

@@ -24,3 +24,24 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/* Custom Leaflet marker wrappers */
+.sale-tro-pin-icon,
+.sale-tro-cluster-icon,
+.sale-tro-district-icon,
+.sale-tro-anchor-icon {
+  background: transparent;
+  border: none;
+}
+
+.sale-tro-pin-badge {
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.sale-tro-pin-badge:hover {
+  transform: translateY(-2px) scale(1.06);
+}
+
+.leaflet-container {
+  font-family: "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}

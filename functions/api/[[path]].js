@@ -180,6 +180,14 @@ async function ensureSchema(db) {
   } catch {}
 
   try {
+    await db.prepare('ALTER TABLE rooms ADD COLUMN lat REAL DEFAULT NULL').run();
+  } catch {}
+
+  try {
+    await db.prepare('ALTER TABLE rooms ADD COLUMN lng REAL DEFAULT NULL').run();
+  } catch {}
+
+  try {
     await db.prepare("ALTER TABLE sheet_sources ADD COLUMN sheet_gid TEXT DEFAULT '0'").run();
   } catch {}
 
@@ -2181,6 +2189,100 @@ export async function onRequest(context) {
 
     // ROOMS
     if (resource === 'rooms') {
+      const parseValidHanoiLatLng = (rawLat, rawLng) => {
+        if (rawLat === null && rawLng === null) return { isClear: true, lat: null, lng: null };
+        if (rawLat === undefined || rawLng === undefined || rawLat === '' || rawLng === '') {
+          return { isClear: false, valid: false };
+        }
+        const lat = Number(rawLat);
+        const lng = Number(rawLng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return { isClear: false, valid: false };
+        if (lat < 20.5 || lat > 21.5 || lng < 105.2 || lng > 106.2) return { isClear: false, valid: false };
+        return { isClear: false, valid: true, lat, lng };
+      };
+
+      const buildRoomsFilterQuery = (params, { includeDescriptionInSearch = true } = {}) => {
+        const statusParam = params.get('status');
+        const district = params.get('district');
+        const roomType = params.get('room_type');
+        const landlordId = params.get('landlord_id');
+        const sheetSourceId = params.get('sheet_source_id');
+        const minPrice = params.get('min_price');
+        const maxPrice = params.get('max_price');
+        const idsParam = params.get('ids');
+        const q = params.get('q') || params.get('search');
+
+        let whereSql = ' WHERE 1=1';
+        const bindings = [];
+
+        if (idsParam) {
+          const ids = idsParam
+            .split(',')
+            .map((v) => Number(v.trim()))
+            .filter((n) => Number.isInteger(n) && n > 0)
+            .slice(0, 60);
+          if (ids.length > 0) {
+            const ph = ids.map(() => '?').join(',');
+            whereSql += ` AND r.id IN (${ph})`;
+            bindings.push(...ids);
+          } else {
+            whereSql += ' AND 1=0';
+          }
+        }
+
+        if (statusParam) {
+          const statuses = statusParam.split(',').map((s) => s.trim()).filter(Boolean);
+          if (statuses.length > 0) {
+            const placeholders = statuses.map(() => '?').join(',');
+            whereSql += ` AND r.status IN (${placeholders})`;
+            bindings.push(...statuses);
+          }
+        }
+
+        if (district) {
+          whereSql += ' AND r.district = ?';
+          bindings.push(district);
+        }
+
+        if (roomType) {
+          whereSql += ' AND r.room_type = ?';
+          bindings.push(roomType);
+        }
+
+        if (landlordId && !isNaN(Number(landlordId))) {
+          whereSql += ' AND r.landlord_id = ?';
+          bindings.push(Number(landlordId));
+        }
+
+        if (sheetSourceId && !isNaN(Number(sheetSourceId))) {
+          whereSql += ' AND r.sheet_source_id = ?';
+          bindings.push(Number(sheetSourceId));
+        }
+
+        if (minPrice && !isNaN(Number(minPrice))) {
+          whereSql += ' AND r.price >= ?';
+          bindings.push(Number(minPrice));
+        }
+
+        if (maxPrice && !isNaN(Number(maxPrice))) {
+          whereSql += ' AND r.price <= ?';
+          bindings.push(Number(maxPrice));
+        }
+
+        if (q && q.trim()) {
+          const term = `%${q.trim()}%`;
+          if (includeDescriptionInSearch) {
+            whereSql += ' AND (r.address LIKE ? OR r.code LIKE ? OR r.street LIKE ? OR r.district LIKE ? OR r.description LIKE ? OR r.amenities LIKE ? OR l.name LIKE ?)';
+            bindings.push(term, term, term, term, term, term, term);
+          } else {
+            whereSql += ' AND (r.address LIKE ? OR r.code LIKE ? OR r.street LIKE ? OR r.district LIKE ? OR r.amenities LIKE ? OR l.name LIKE ?)';
+            bindings.push(term, term, term, term, term, term);
+          }
+        }
+
+        return { whereSql, bindings };
+      };
+
       if (idOrSub === 'stats' && request.method === 'GET') {
         const statusRes = await db.prepare('SELECT status, count(*) as c FROM rooms GROUP BY status').all();
         const counts = { total: 0, trong: 0, sap_trong: 0, da_coc: 0, da_thue: 0 };
@@ -2203,6 +2305,36 @@ export async function onRequest(context) {
         return jsonResponse({
           ...counts,
           by_district: distRes.results || [],
+        });
+      }
+
+      if (idOrSub === 'map' && request.method === 'GET') {
+        const params = url.searchParams;
+        const limit = Math.min(15000, Math.max(1, Number(params.get('limit')) || 8000));
+        const { whereSql, bindings } = buildRoomsFilterQuery(params, { includeDescriptionInSearch: false });
+
+        const countRow = await db
+          .prepare(`SELECT count(*) as total FROM rooms r LEFT JOIN landlords l ON r.landlord_id = l.id${whereSql}`)
+          .bind(...bindings)
+          .first();
+        const total = Number(countRow?.total) || 0;
+
+        const mapSql = `
+          SELECT r.id, r.code, r.address, r.street, r.district, r.price, r.area_m2,
+                 r.room_type, r.status, r.available_from, r.lat, r.lng,
+                 r.sheet_url, r.drive_url, l.name as landlord_name
+          FROM rooms r
+          LEFT JOIN landlords l ON r.landlord_id = l.id
+          ${whereSql}
+          ORDER BY CASE r.status WHEN 'trong' THEN 0 WHEN 'sap_trong' THEN 1 WHEN 'da_coc' THEN 2 ELSE 3 END, r.price ASC, r.id DESC
+          LIMIT ?
+        `;
+        const rowsRes = await db.prepare(mapSql).bind(...bindings, limit).all();
+        const items = rowsRes.results || [];
+        return jsonResponse({
+          items,
+          total,
+          truncated: total > items.length,
         });
       }
 
@@ -2495,6 +2627,50 @@ export async function onRequest(context) {
           return jsonResponse({ ok: true, id: roomId, status });
         }
 
+        if (action === 'location' && request.method === 'PATCH') {
+          const authUser = await verifyAuth(request);
+          if (!authUser) return errorResponse('Vui lòng đăng nhập để ghim vị trí', 401);
+
+          const body = await request.json().catch(() => ({}));
+          const parsed = parseValidHanoiLatLng(body.lat, body.lng);
+          if (!parsed.isClear && !parsed.valid) {
+            return errorResponse('Tọa độ không hợp lệ (ngoài phạm vi Hà Nội)');
+          }
+
+          await db
+            .prepare("UPDATE rooms SET lat = ?, lng = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+            .bind(parsed.lat, parsed.lng, roomId)
+            .run();
+
+          let updatedCount = 1;
+          if (body.apply_to_building === true) {
+            const roomInfo = await db
+              .prepare('SELECT district, address, street FROM rooms WHERE id = ?')
+              .bind(roomId)
+              .first();
+            if (roomInfo) {
+              const addr = String(roomInfo.address || '').trim();
+              const street = String(roomInfo.street || '').trim();
+              const district = String(roomInfo.district || '').trim();
+              if (addr) {
+                const res = await db
+                  .prepare("UPDATE rooms SET lat = ?, lng = ?, updated_at = datetime('now', 'localtime') WHERE id != ? AND district = ? AND address = ?")
+                  .bind(parsed.lat, parsed.lng, roomId, district, addr)
+                  .run();
+                updatedCount += Number(res.meta?.changes) || 0;
+              } else if (street) {
+                const res = await db
+                  .prepare("UPDATE rooms SET lat = ?, lng = ?, updated_at = datetime('now', 'localtime') WHERE id != ? AND district = ? AND street = ?")
+                  .bind(parsed.lat, parsed.lng, roomId, district, street)
+                  .run();
+                updatedCount += Number(res.meta?.changes) || 0;
+              }
+            }
+          }
+
+          return jsonResponse({ ok: true, id: roomId, lat: parsed.lat, lng: parsed.lng, updated_count: updatedCount });
+        }
+
         if (action === 'attach-drive' && request.method === 'POST') {
           const { url: driveUrl } = await request.json().catch(() => ({}));
           if (!driveUrl) return errorResponse('Vui lòng nhập link Google Drive');
@@ -2568,21 +2744,45 @@ export async function onRequest(context) {
 
         if (request.method === 'PUT') {
           const body = await request.json().catch(() => ({}));
-          await db.prepare(`
-            UPDATE rooms SET
-              code = ?, address = ?, street = ?, district = ?, price = ?, deposit = ?,
-              area_m2 = ?, room_type = ?, amenities = ?, electric_price = ?, water_price = ?,
-              status = ?, available_from = ?, description = ?, private_note = ?,
-              landlord_id = ?, updated_at = datetime('now', 'localtime')
-            WHERE id = ?
-          `).bind(
-            body.code || '', body.address || '', body.street || '', body.district || '',
-            Number(body.price) || 0, Number(body.deposit) || 0,
-            body.area_m2 ? Number(body.area_m2) : null, body.room_type || 'Khép kín',
-            body.amenities || '', body.electric_price || '', body.water_price || '',
-            body.status || 'trong', body.available_from || '', body.description || '',
-            body.private_note || '', body.landlord_id || null, roomId
-          ).run();
+          const hasLatLng =
+            Object.prototype.hasOwnProperty.call(body, 'lat') &&
+            Object.prototype.hasOwnProperty.call(body, 'lng');
+          const parsedLoc = hasLatLng ? parseValidHanoiLatLng(body.lat, body.lng) : null;
+
+          if (hasLatLng && (parsedLoc.isClear || parsedLoc.valid)) {
+            await db.prepare(`
+              UPDATE rooms SET
+                code = ?, address = ?, street = ?, district = ?, price = ?, deposit = ?,
+                area_m2 = ?, room_type = ?, amenities = ?, electric_price = ?, water_price = ?,
+                status = ?, available_from = ?, description = ?, private_note = ?,
+                landlord_id = ?, lat = ?, lng = ?, updated_at = datetime('now', 'localtime')
+              WHERE id = ?
+            `).bind(
+              body.code || '', body.address || '', body.street || '', body.district || '',
+              Number(body.price) || 0, Number(body.deposit) || 0,
+              body.area_m2 ? Number(body.area_m2) : null, body.room_type || 'Khép kín',
+              body.amenities || '', body.electric_price || '', body.water_price || '',
+              body.status || 'trong', body.available_from || '', body.description || '',
+              body.private_note || '', body.landlord_id || null,
+              parsedLoc.lat, parsedLoc.lng, roomId
+            ).run();
+          } else {
+            await db.prepare(`
+              UPDATE rooms SET
+                code = ?, address = ?, street = ?, district = ?, price = ?, deposit = ?,
+                area_m2 = ?, room_type = ?, amenities = ?, electric_price = ?, water_price = ?,
+                status = ?, available_from = ?, description = ?, private_note = ?,
+                landlord_id = ?, updated_at = datetime('now', 'localtime')
+              WHERE id = ?
+            `).bind(
+              body.code || '', body.address || '', body.street || '', body.district || '',
+              Number(body.price) || 0, Number(body.deposit) || 0,
+              body.area_m2 ? Number(body.area_m2) : null, body.room_type || 'Khép kín',
+              body.amenities || '', body.electric_price || '', body.water_price || '',
+              body.status || 'trong', body.available_from || '', body.description || '',
+              body.private_note || '', body.landlord_id || null, roomId
+            ).run();
+          }
           return jsonResponse({ ok: true, id: roomId });
         }
 
@@ -2596,64 +2796,9 @@ export async function onRequest(context) {
       // List or Create Rooms
       if (request.method === 'GET') {
         const params = url.searchParams;
-        const statusParam = params.get('status');
-        const district = params.get('district');
-        const roomType = params.get('room_type');
-        const landlordId = params.get('landlord_id');
-        const sheetSourceId = params.get('sheet_source_id');
-        const minPrice = params.get('min_price');
-        const maxPrice = params.get('max_price');
-        const q = params.get('q') || params.get('search');
         const sort = params.get('sort') || 'updated_desc';
         const isPaginated = params.has('page');
-
-        let whereSql = ' WHERE 1=1';
-        const bindings = [];
-
-        if (statusParam) {
-          const statuses = statusParam.split(',').map((s) => s.trim()).filter(Boolean);
-          if (statuses.length > 0) {
-            const placeholders = statuses.map(() => '?').join(',');
-            whereSql += ` AND r.status IN (${placeholders})`;
-            bindings.push(...statuses);
-          }
-        }
-
-        if (district) {
-          whereSql += ' AND r.district = ?';
-          bindings.push(district);
-        }
-
-        if (roomType) {
-          whereSql += ' AND r.room_type = ?';
-          bindings.push(roomType);
-        }
-
-        if (landlordId && !isNaN(Number(landlordId))) {
-          whereSql += ' AND r.landlord_id = ?';
-          bindings.push(Number(landlordId));
-        }
-
-        if (sheetSourceId && !isNaN(Number(sheetSourceId))) {
-          whereSql += ' AND r.sheet_source_id = ?';
-          bindings.push(Number(sheetSourceId));
-        }
-
-        if (minPrice && !isNaN(Number(minPrice))) {
-          whereSql += ' AND r.price >= ?';
-          bindings.push(Number(minPrice));
-        }
-
-        if (maxPrice && !isNaN(Number(maxPrice))) {
-          whereSql += ' AND r.price <= ?';
-          bindings.push(Number(maxPrice));
-        }
-
-        if (q && q.trim()) {
-          whereSql += ' AND (r.address LIKE ? OR r.code LIKE ? OR r.street LIKE ? OR r.district LIKE ? OR r.description LIKE ? OR r.amenities LIKE ? OR l.name LIKE ?)';
-          const term = `%${q.trim()}%`;
-          bindings.push(term, term, term, term, term, term, term);
-        }
+        const { whereSql, bindings } = buildRoomsFilterQuery(params, { includeDescriptionInSearch: true });
 
         let orderSql = ' ORDER BY r.updated_at DESC, r.id DESC';
         if (sort === 'price_asc') {
@@ -2740,20 +2885,23 @@ export async function onRequest(context) {
       if (request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
         if (!body.district) return errorResponse('Vui lòng chọn quận');
+        const parsedLoc = parseValidHanoiLatLng(body.lat, body.lng);
+        const latVal = parsedLoc.valid ? parsedLoc.lat : null;
+        const lngVal = parsedLoc.valid ? parsedLoc.lng : null;
 
         const res = await db.prepare(`
           INSERT INTO rooms (
             landlord_id, code, address, street, district, price, deposit, area_m2,
             room_type, amenities, electric_price, water_price, status, available_from,
-            description, private_note, source
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')
+            description, private_note, lat, lng, source
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')
         `).bind(
           body.landlord_id || null, body.code || '', body.address || '', body.street || '',
           body.district || '', Number(body.price) || 0, Number(body.deposit) || 0,
           body.area_m2 ? Number(body.area_m2) : null, body.room_type || 'Khép kín',
           body.amenities || '', body.electric_price || '', body.water_price || '',
           body.status || 'trong', body.available_from || '', body.description || '',
-          body.private_note || ''
+          body.private_note || '', latVal, lngVal
         ).run();
 
         return jsonResponse({ ok: true, id: res.meta?.last_row_id }, 201);
