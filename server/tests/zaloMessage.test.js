@@ -6,6 +6,7 @@ import {
   buildZaloRichHtml,
   computePhotoGridLayout,
   getImageFetchUrl,
+  shareMessageAndImagesNative,
 } from '../../web/src/utils/zaloMessage.js';
 
 test('buildZaloMessage never leaks private address, private_note, or landlord phone', () => {
@@ -132,4 +133,169 @@ test('computePhotoGridLayout handles 1..12 photos cleanly within canvas bounds a
   assert.equal(twelve.renderedCount, 9);
   assert.equal(twelve.overflowCount, 3);
   assert.equal(twelve.rects.length, 9);
+});
+
+async function withMockedNavigator(mockNav, fn) {
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: mockNav,
+  });
+  try {
+    return await fn();
+  } finally {
+    if (prevDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevDesc);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+}
+
+test('shareMessageAndImagesNative sends text card + all photos + text in 1 call via preloaded fast path', async () => {
+  const shareCalls = [];
+  const clipboardWrites = [];
+  const images = [
+    { id: 1, url: 'https://example.com/1.jpg', roomCode: 'P301' },
+    { id: 2, url: 'https://example.com/2.jpg', roomCode: 'P301' },
+    { id: 3, url: 'https://example.com/3.jpg', roomCode: 'P301' },
+  ];
+  const preloadedFiles = new Map(
+    images.map((img, i) => [img.id, new File([`img-${i}`], `phong-P301-anh-${i + 1}.jpg`, { type: 'image/jpeg' })])
+  );
+  const preloadedTextCardFile = new File(['card'], '00-thong-tin-phong.jpg', { type: 'image/jpeg' });
+
+  await withMockedNavigator(
+    {
+      canShare: () => true,
+      share: async (payload) => {
+        shareCalls.push(payload);
+      },
+      clipboard: {
+        writeText: async (txt) => {
+          clipboardWrites.push(txt);
+        },
+      },
+    },
+    async () => {
+      const res = await shareMessageAndImagesNative({
+        messageText: '[P301] Studio — Đại La',
+        images,
+        preloadedFiles,
+        preloadedTextCardFile,
+        includeTextCardImage: true,
+        title: 'Gửi phòng P301',
+      });
+      assert.equal(res.sharedFiles, 4);
+      assert.equal(res.photoCount, 3);
+      assert.equal(res.includedTextCard, true);
+      assert.equal(shareCalls.length, 1);
+      assert.equal(shareCalls[0].text, '[P301] Studio — Đại La');
+      assert.deepEqual(
+        shareCalls[0].files.map((f) => f.name),
+        ['00-thong-tin-phong.jpg', 'phong-P301-anh-1.jpg', 'phong-P301-anh-2.jpg', 'phong-P301-anh-3.jpg']
+      );
+      assert.deepEqual(clipboardWrites, ['[P301] Studio — Đại La']);
+    }
+  );
+});
+
+test('shareMessageAndImagesNative falls back to files-only share when text+files is rejected', async () => {
+  const shareCalls = [];
+  const images = [{ id: 1, url: 'https://example.com/1.jpg', roomCode: 'P101' }];
+  const preloadedFiles = new Map([[1, new File(['a'], 'phong-P101-anh-1.jpg', { type: 'image/jpeg' })]]);
+  const preloadedTextCardFile = new File(['card'], '00-thong-tin-phong.jpg', { type: 'image/jpeg' });
+
+  await withMockedNavigator(
+    {
+      canShare: (data) => Boolean(data?.files) && !data?.text,
+      share: async (payload) => {
+        shareCalls.push(payload);
+      },
+    },
+    async () => {
+      const res = await shareMessageAndImagesNative({
+        messageText: 'Thông tin phòng',
+        images,
+        preloadedFiles,
+        preloadedTextCardFile,
+        includeTextCardImage: true,
+      });
+      assert.equal(res.sharedFiles, 2);
+      assert.equal(res.includedTextCard, true);
+      assert.equal(shareCalls.length, 1);
+      assert.equal(shareCalls[0].text, undefined);
+      assert.equal(shareCalls[0].files.length, 2);
+    }
+  );
+});
+
+test('shareMessageAndImagesNative caps to 9 files when browser limits share batch size', async () => {
+  const shareCalls = [];
+  const images = Array.from({ length: 11 }, (_, i) => ({ id: i + 1, roomCode: 'P202' }));
+  const preloadedFiles = new Map(
+    images.map((img, i) => [img.id, new File(['x'], `phong-P202-anh-${i + 1}.jpg`, { type: 'image/jpeg' })])
+  );
+  const preloadedTextCardFile = new File(['card'], '00-thong-tin-phong.jpg', { type: 'image/jpeg' });
+
+  await withMockedNavigator(
+    {
+      canShare: (data) => Array.isArray(data?.files) && data.files.length <= 9,
+      share: async (payload) => {
+        shareCalls.push(payload);
+      },
+    },
+    async () => {
+      const res = await shareMessageAndImagesNative({
+        messageText: 'Room info',
+        images,
+        preloadedFiles,
+        preloadedTextCardFile,
+        includeTextCardImage: true,
+      });
+      assert.equal(res.sharedFiles, 9);
+      assert.equal(res.photoCount, 8);
+      assert.equal(res.includedTextCard, true);
+      assert.equal(shareCalls[0].files[0].name, '00-thong-tin-phong.jpg');
+      assert.equal(shareCalls[0].files.length, 9);
+    }
+  );
+});
+
+test('shareMessageAndImagesNative omits text card when includeTextCardImage is false', async () => {
+  const shareCalls = [];
+  const images = [
+    { id: 10, roomCode: '305' },
+    { id: 11, roomCode: '305' },
+  ];
+  const preloadedFiles = new Map(
+    images.map((img, i) => [img.id, new File(['p'], `phong-305-anh-${i + 1}.jpg`, { type: 'image/jpeg' })])
+  );
+  const preloadedTextCardFile = new File(['card'], '00-thong-tin-phong.jpg', { type: 'image/jpeg' });
+
+  await withMockedNavigator(
+    {
+      canShare: () => true,
+      share: async (payload) => {
+        shareCalls.push(payload);
+      },
+    },
+    async () => {
+      const res = await shareMessageAndImagesNative({
+        messageText: 'Chỉ gửi ảnh',
+        images,
+        preloadedFiles,
+        preloadedTextCardFile,
+        includeTextCardImage: false,
+      });
+      assert.equal(res.sharedFiles, 2);
+      assert.equal(res.photoCount, 2);
+      assert.equal(res.includedTextCard, false);
+      assert.deepEqual(
+        shareCalls[0].files.map((f) => f.name),
+        ['phong-305-anh-1.jpg', 'phong-305-anh-2.jpg']
+      );
+    }
+  );
 });

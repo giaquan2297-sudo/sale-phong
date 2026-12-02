@@ -676,16 +676,21 @@ function wrapCardTextLine(ctx, text, maxWidth) {
 }
 
 /**
- * Render a pure, crisp PNG text card (NO photos embedded) so Zalo Share always carries the info alongside individual photos.
+ * Render a pure, crisp text info card (NO photos embedded) so 1-tap Zalo Share always carries the info alongside individual photos.
  */
-export async function renderTextInfoCardPng({ messageText, rooms = [] }) {
+export async function renderTextInfoCardBlob({
+  messageText,
+  rooms = [],
+  mimeType = 'image/jpeg',
+  quality = 0.95,
+}) {
   const W = 1080;
   const PAD = 30;
   const CONTENT_W = W - PAD * 2;
-  const HEADER_H = 92;
+  const HEADER_H = 96;
   const BOX_PAD_X = 30;
-  const BOX_PAD_Y = 26;
-  const LINE_H = 38;
+  const BOX_PAD_Y = 28;
+  const LINE_H = 42;
   const TEXT_W = CONTENT_W - BOX_PAD_X * 2;
 
   const measureCanvas = document.createElement('canvas');
@@ -703,8 +708,8 @@ export async function renderTextInfoCardPng({ messageText, rooms = [] }) {
     const isAlbumLine = /^📸/.test(trimmed);
     mCtx.font =
       isRoomTitle || isPriceLine
-        ? '700 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif'
-        : '400 25px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+        ? '700 28px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif'
+        : '400 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
 
     for (const wLine of wrapCardTextLine(mCtx, trimmed, TEXT_W)) {
       styledLines.push({
@@ -743,11 +748,11 @@ export async function renderTextInfoCardPng({ messageText, rooms = [] }) {
 
   ctx.fillStyle = '#FFFFFF';
   ctx.font = '700 28px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(headerTitle.slice(0, 56), PAD, 42);
+  ctx.fillText(headerTitle.slice(0, 56), PAD, 44);
 
   ctx.fillStyle = '#CCFBF1';
-  ctx.font = '500 20px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(headerSub, PAD, 73);
+  ctx.font = '500 21px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(headerSub, PAD, 76);
 
   ctx.save();
   drawCardRect(ctx, PAD, boxTop, CONTENT_W, textBoxH, 16);
@@ -758,35 +763,43 @@ export async function renderTextInfoCardPng({ messageText, rooms = [] }) {
   ctx.stroke();
   ctx.restore();
 
-  let cursorY = boxTop + BOX_PAD_Y + 26;
+  let cursorY = boxTop + BOX_PAD_Y + 28;
   for (const item of displayLines) {
     if (item.kind === 'blank') {
-      cursorY += LINE_H * 0.65;
+      cursorY += LINE_H * 0.6;
       continue;
     }
     if (item.kind === 'title') {
       ctx.fillStyle = '#0F172A';
-      ctx.font = '700 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '700 28px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
     } else if (item.kind === 'price') {
       ctx.fillStyle = '#0D6E6E';
-      ctx.font = '700 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '700 28px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
     } else if (item.kind === 'link') {
       ctx.fillStyle = '#0369A1';
-      ctx.font = '600 23px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '600 24px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
     } else {
       ctx.fillStyle = '#1E293B';
-      ctx.font = '400 25px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '400 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
     }
     ctx.fillText(item.text, PAD + BOX_PAD_X, cursorY);
     cursorY += LINE_H;
   }
 
   return await new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) resolve(blob);
-      else reject(new Error('Không thể tạo thẻ thông tin chữ'));
-    }, 'image/png');
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Không thể tạo thẻ thông tin chữ'));
+      },
+      mimeType,
+      quality
+    );
   });
+}
+
+export async function renderTextInfoCardPng({ messageText, rooms = [] }) {
+  return renderTextInfoCardBlob({ messageText, rooms, mimeType: 'image/png', quality: 1 });
 }
 
 export async function shareMessageAndImagesNative({
@@ -794,64 +807,141 @@ export async function shareMessageAndImagesNative({
   rooms = [],
   images = [],
   preloadedBlobs = null,
-  includeTextCardImage = false,
+  preloadedFiles = null,
+  preloadedTextCardFile = null,
+  includeTextCardImage = true,
   title = 'Thông tin phòng trọ',
 }) {
   if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
     throw new Error('Thiết bị không hỗ trợ chia sẻ trực tiếp');
   }
 
-  // Always copy plain text to clipboard in background so user can also Cmd+V text if desired
+  const targetImgs = (images || []).slice(0, 12);
+  const allPhotosPreloaded =
+    Boolean(preloadedFiles) &&
+    targetImgs.every((img) => typeof File !== 'undefined' && preloadedFiles.get?.(img.id) instanceof File);
+  const textCardReady =
+    !includeTextCardImage ||
+    (typeof File !== 'undefined' && preloadedTextCardFile instanceof File);
+
+  let files = [];
+  let includedTextCard = false;
+
+  if (allPhotosPreloaded && textCardReady) {
+    // Synchronous fast path: zero awaits before navigator.share preserves Safari/iOS user gesture
+    if (includeTextCardImage && preloadedTextCardFile) {
+      files.push(preloadedTextCardFile);
+      includedTextCard = true;
+    }
+    targetImgs.forEach((img) => {
+      files.push(preloadedFiles.get(img.id));
+    });
+  } else {
+    const [textCardResult, photoResults] = await Promise.all([
+      includeTextCardImage
+        ? textCardReady && preloadedTextCardFile
+          ? Promise.resolve(preloadedTextCardFile)
+          : renderTextInfoCardBlob({ messageText, rooms, mimeType: 'image/jpeg', quality: 0.95 }).catch(
+              () => null
+            )
+        : Promise.resolve(null),
+      Promise.allSettled(
+        targetImgs.map(async (img) => {
+          const readyFile = preloadedFiles?.get?.(img.id);
+          if (typeof File !== 'undefined' && readyFile instanceof File) {
+            return readyFile;
+          }
+          const cached = preloadedBlobs?.get?.(img.id);
+          if (cached) {
+            try {
+              return await cached;
+            } catch {
+              // fallback to fresh fetch
+            }
+          }
+          return await fetchImageBlob(img);
+        })
+      ),
+    ]);
+
+    if (textCardResult) {
+      if (typeof File !== 'undefined' && textCardResult instanceof File) {
+        files.push(textCardResult);
+      } else {
+        const cardType = textCardResult.type || 'image/jpeg';
+        const cardExt = cardType.includes('png') ? 'png' : 'jpg';
+        files.push(new File([textCardResult], `00-thong-tin-phong.${cardExt}`, { type: cardType }));
+      }
+      includedTextCard = true;
+    }
+
+    photoResults.forEach((res, idx) => {
+      if (res.status === 'fulfilled' && res.value) {
+        if (typeof File !== 'undefined' && res.value instanceof File) {
+          files.push(res.value);
+        } else {
+          const mime = res.value.type || 'image/jpeg';
+          const filename = buildImageDownloadName(targetImgs[idx]?.roomCode || '', idx, mime);
+          files.push(new File([res.value], filename, { type: mime }));
+        }
+      }
+    });
+  }
+
+  if (files.length > 9 && typeof navigator.canShare === 'function' && !navigator.canShare({ files })) {
+    files = files.slice(0, 9);
+  }
+
+  let photoCount = Math.max(0, files.length - (includedTextCard ? 1 : 0));
+  let shared = false;
+
+  if (files.length > 0) {
+    const canShareTextAndFiles =
+      typeof navigator.canShare !== 'function' ||
+      navigator.canShare({ title, text: messageText, files });
+
+    if (canShareTextAndFiles) {
+      try {
+        await navigator.share({ title, text: messageText, files });
+        shared = true;
+      } catch (err) {
+        if (err?.name === 'AbortError' || err?.name === 'NotAllowedError') {
+          throw err;
+        }
+        // Fall back to files-only share below (browsers/OS that disallow text+files together)
+      }
+    }
+
+    if (!shared) {
+      const canShareFilesOnly =
+        typeof navigator.canShare !== 'function' || navigator.canShare({ files });
+      if (canShareFilesOnly) {
+        try {
+          await navigator.share({ files });
+          shared = true;
+        } catch (err) {
+          if (err?.name === 'AbortError' || err?.name === 'NotAllowedError') {
+            throw err;
+          }
+        }
+      }
+    }
+  }
+
+  if (!shared) {
+    await navigator.share({ title, text: messageText });
+    if (navigator.clipboard?.writeText && messageText) {
+      navigator.clipboard.writeText(String(messageText)).catch(() => {});
+    }
+    return { sharedFiles: 0, photoCount: 0, includedTextCard: false };
+  }
+
+  // Copy plain text AFTER share resolves so clipboard call never consumes user-gesture activation
   if (navigator.clipboard?.writeText && messageText) {
     navigator.clipboard.writeText(String(messageText)).catch(() => {});
   }
 
-  const photoLimit = includeTextCardImage ? 8 : 9;
-  const targetImgs = (images || []).slice(0, photoLimit);
-
-  const [textCardResult, photoResults] = await Promise.all([
-    includeTextCardImage
-      ? renderTextInfoCardPng({ messageText, rooms }).catch(() => null)
-      : Promise.resolve(null),
-    Promise.allSettled(
-      targetImgs.map(async (img) => {
-        const cached = preloadedBlobs?.get(img.id);
-        if (cached) {
-          try {
-            return await cached;
-          } catch {
-            // fallback to fresh fetch
-          }
-        }
-        return await fetchImageBlob(img);
-      })
-    ),
-  ]);
-
-  const files = [];
-  let includedTextCard = false;
-  if (textCardResult) {
-    files.push(new File([textCardResult], '00-thong-tin-phong.png', { type: 'image/png' }));
-    includedTextCard = true;
-  }
-
-  let photoCount = 0;
-  photoResults.forEach((res, idx) => {
-    if (res.status === 'fulfilled' && res.value) {
-      const mime = res.value.type || 'image/jpeg';
-      const filename = buildImageDownloadName(targetImgs[idx]?.roomCode || '', idx, mime);
-      files.push(new File([res.value], filename, { type: mime }));
-      photoCount++;
-    }
-  });
-
-  if (files.length > 0 && navigator.canShare?.({ files })) {
-    await navigator.share({ title, text: messageText, files });
-    return { sharedFiles: files.length, photoCount, includedTextCard };
-  }
-
-  await navigator.share({ title, text: messageText });
-  return { sharedFiles: 0, photoCount: 0, includedTextCard: false };
+  return { sharedFiles: files.length, photoCount, includedTextCard };
 }
 
 export function downloadBlobAsFile(blob, filename = 'phong-tro-anh.png') {

@@ -20,6 +20,7 @@ import { api } from '../api/client';
 import { formatPrice } from '../utils/format';
 import {
   blobToPngBlob,
+  buildImageDownloadName,
   buildZaloMessage,
   copyAllRoomPhotosToClipboard,
   copySingleImageToClipboard,
@@ -27,6 +28,7 @@ import {
   downloadImagesIndividually,
   fetchImageBlob,
   imageToPngBlob,
+  renderTextInfoCardBlob,
   shareMessageAndImagesNative,
 } from '../utils/zaloMessage';
 import { useToast } from './Toast';
@@ -88,12 +90,18 @@ export default function ZaloSendModal({ rooms, onClose }) {
   const [copiedSingleIds, setCopiedSingleIds] = useState([]);
   const [lastCopyFeedback, setLastCopyFeedback] = useState('');
   const [downloadProgress, setDownloadProgress] = useState(null); // null | { done, total }
+  const [includeTextCardOnShare, setIncludeTextCardOnShare] = useState(true);
+  const [showTextCardPreview, setShowTextCardPreview] = useState(false);
+  const [textCardPreviewUrl, setTextCardPreviewUrl] = useState('');
+  const [readyPhotoCount, setReadyPhotoCount] = useState(0);
   const [isSharingNative, setIsSharingNative] = useState(false);
   const [copiedCartUrl, setCopiedCartUrl] = useState(false);
   const [savedSend, setSavedSend] = useState(false);
 
-  // Shared background caches: raw image blobs (for grid collage / Share) + PNG blobs (for instant single-photo copy)
+  // Shared background caches: raw blobs, prebuilt File objects (for zero-await 1-tap Share), text card File, & PNG blobs
   const rawBlobCacheRef = useRef(new Map());
+  const readyPhotoFilesRef = useRef(new Map());
+  const readyTextCardFileRef = useRef(null);
   const pngCacheRef = useRef(new Map());
 
   useEffect(() => {
@@ -104,7 +112,15 @@ export default function ZaloSendModal({ rooms, onClose }) {
     setCopiedAllPhotos(false);
     setCopiedSingleIds([]);
     setLastCopyFeedback('');
+    setReadyPhotoCount(0);
+    setShowTextCardPreview(false);
+    setTextCardPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return '';
+    });
     rawBlobCacheRef.current = new Map();
+    readyPhotoFilesRef.current = new Map();
+    readyTextCardFileRef.current = null;
     pngCacheRef.current = new Map();
   }, [rooms]);
 
@@ -189,25 +205,59 @@ export default function ZaloSendModal({ rooms, onClose }) {
     [allImages, selectedImageIds]
   );
 
-  // Pre-cache up to 9 selected images (raw blob -> PNG) in batches of 2 so 1-tap Share & Clipboard are instant
+  // Pre-cache up to 12 selected images (raw blob -> ready File & PNG) in batches of 2 so 1-tap Share & Clipboard are instant
   useEffect(() => {
     let cancelled = false;
-    const toWarm = selectedImages.slice(0, 9);
-    if (toWarm.length === 0) return undefined;
+    const toWarm = selectedImages.slice(0, 12);
+    if (toWarm.length === 0) {
+      setReadyPhotoCount(0);
+      return undefined;
+    }
+
+    const syncReadyCount = () => {
+      if (cancelled) return;
+      const count = toWarm.filter((img) => readyPhotoFilesRef.current.has(img.id)).length;
+      setReadyPhotoCount(count);
+    };
+    syncReadyCount();
 
     (async () => {
       for (let i = 0; i < toWarm.length; i += 2) {
         if (cancelled) return;
         const batch = toWarm.slice(i, i + 2);
         await Promise.allSettled(
-          batch.map((img) => {
+          batch.map((img, offset) => {
+            const imgIdx = i + offset;
             if (!rawBlobCacheRef.current.has(img.id)) {
-              const rawP = fetchImageBlob(img).catch((err) => {
-                rawBlobCacheRef.current.delete(img.id);
-                throw err;
-              });
+              const rawP = fetchImageBlob(img)
+                .then((blob) => {
+                  if (!cancelled && typeof File !== 'undefined' && !readyPhotoFilesRef.current.has(img.id)) {
+                    const mime = blob.type || 'image/jpeg';
+                    const filename = buildImageDownloadName(img.roomCode || '', imgIdx, mime);
+                    readyPhotoFilesRef.current.set(img.id, new File([blob], filename, { type: mime }));
+                    syncReadyCount();
+                  }
+                  return blob;
+                })
+                .catch((err) => {
+                  rawBlobCacheRef.current.delete(img.id);
+                  throw err;
+                });
               rawBlobCacheRef.current.set(img.id, rawP);
+            } else if (!readyPhotoFilesRef.current.has(img.id)) {
+              rawBlobCacheRef.current
+                .get(img.id)
+                .then((blob) => {
+                  if (!cancelled && typeof File !== 'undefined' && !readyPhotoFilesRef.current.has(img.id)) {
+                    const mime = blob.type || 'image/jpeg';
+                    const filename = buildImageDownloadName(img.roomCode || '', imgIdx, mime);
+                    readyPhotoFilesRef.current.set(img.id, new File([blob], filename, { type: mime }));
+                    syncReadyCount();
+                  }
+                })
+                .catch(() => {});
             }
+
             if (!pngCacheRef.current.has(img.id)) {
               const pngP = rawBlobCacheRef.current
                 .get(img.id)
@@ -218,7 +268,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
                 });
               pngCacheRef.current.set(img.id, pngP);
             }
-            return pngCacheRef.current.get(img.id);
+            return rawBlobCacheRef.current.get(img.id);
           })
         );
       }
@@ -228,6 +278,49 @@ export default function ZaloSendModal({ rooms, onClose }) {
       cancelled = true;
     };
   }, [selectedImages]);
+
+  // Debounced pre-render of pure text info card File for zero-await 1-tap Share
+  useEffect(() => {
+    if (!includeTextCardOnShare || !String(messageText || '').trim()) {
+      readyTextCardFileRef.current = null;
+      setTextCardPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return '';
+      });
+      return undefined;
+    }
+
+    let cancelled = false;
+    let createdUrl = '';
+    const timer = setTimeout(async () => {
+      try {
+        const blob = await renderTextInfoCardBlob({
+          messageText,
+          rooms: resolvedRooms,
+          mimeType: 'image/jpeg',
+          quality: 0.95,
+        });
+        if (cancelled) return;
+        if (typeof File !== 'undefined') {
+          readyTextCardFileRef.current = new File([blob], '00-thong-tin-phong.jpg', {
+            type: blob.type || 'image/jpeg',
+          });
+        }
+        createdUrl = URL.createObjectURL(blob);
+        setTextCardPreviewUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return createdUrl;
+        });
+      } catch {
+        if (!cancelled) readyTextCardFileRef.current = null;
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [messageText, resolvedRooms, includeTextCardOnShare]);
 
   useEffect(() => {
     if (!messageEdited) {
@@ -397,24 +490,33 @@ export default function ZaloSendModal({ rooms, onClose }) {
   };
 
   const handleNativeShare = async () => {
-    if (isSharingNative || selectedImages.length === 0) return;
+    if (isSharingNative) return;
     setIsSharingNative(true);
     try {
+      const finalText = composeFinalMessage(cartUrlRef.current || '');
       const res = await shareMessageAndImagesNative({
-        messageText,
+        messageText: finalText,
         rooms: resolvedRooms,
         images: selectedImages,
         preloadedBlobs: rawBlobCacheRef.current,
-        includeTextCardImage: false,
-        title: `Ảnh ${resolvedRooms.length} phòng trọ`,
+        preloadedFiles: readyPhotoFilesRef.current,
+        preloadedTextCardFile: readyTextCardFileRef.current,
+        includeTextCardImage: includeTextCardOnShare,
+        title: `Gửi thông tin ${resolvedRooms.length} phòng trọ`,
       });
       if (res.sharedFiles > 0) {
-        toast(`Đã mở chia sẻ ${res.sharedFiles} ảnh gốc!`);
+        const msg = res.includedTextCard
+          ? `Đã mở gửi 1 chạm: Thẻ chữ + ${res.photoCount} ảnh gốc tách rời!`
+          : `Đã mở chia sẻ ${res.sharedFiles} ảnh gốc!`;
+        setLastCopyFeedback(msg);
+        toast(msg);
       } else {
-        toast('Đã mở chia sẻ');
+        toast('Đã mở chia sẻ nội dung phòng');
       }
     } catch (err) {
-      if (err?.name !== 'AbortError') {
+      if (err?.name === 'NotAllowedError') {
+        toast('Ảnh vừa nạp xong — bấm lại "Gửi 1 chạm" ngay để mở hộp chia sẻ!', 'error');
+      } else if (err?.name !== 'AbortError') {
         toast(err.message || 'Thiết bị không hỗ trợ chia sẻ trực tiếp', 'error');
       }
     } finally {
@@ -545,7 +647,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
             <p className="text-xs text-slate-500 flex items-center gap-1.5 mt-0.5">
               <ShieldCheck className="w-3.5 h-3.5 text-[#0D6E6E] shrink-0" />
               <span>
-                2 nút riêng: Copy chữ &amp; Copy toàn bộ ảnh phòng • Ẩn số nhà &amp; SĐT chủ nhà
+                Gửi 1 chạm cả Chữ + toàn bộ ảnh gốc tách rời • Ẩn số nhà &amp; SĐT chủ nhà
               </span>
             </p>
           </div>
@@ -773,8 +875,82 @@ export default function ZaloSendModal({ rooms, onClose }) {
               />
             </div>
 
-            {/* Primary 2-Button Bar: 1. Copy chữ  |  2. Copy toàn bộ ảnh phòng */}
+            {/* Top Hero Section: 1-Tap Native Share (Text Card + Text + All Full-Res Photos) */}
+            {canNativeShare && (
+              <div className="rounded-xl border-2 border-[#0D6E6E]/40 bg-teal-50/80 p-3.5 space-y-2">
+                <button
+                  type="button"
+                  onClick={handleNativeShare}
+                  disabled={isSharingNative}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-[#0D6E6E] hover:bg-[#0A5858] text-white text-sm font-bold shadow-sm transition-colors disabled:opacity-70"
+                >
+                  {isSharingNative ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Share2 className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {isSharingNative
+                      ? 'Đang mở chia sẻ Chữ + Ảnh...'
+                      : selectedImages.length > 0
+                        ? `Gửi 1 chạm (Chữ + ${selectedImages.length} ảnh gốc)`
+                        : 'Gửi 1 chạm qua Zalo'}
+                  </span>
+                  {selectedImages.length > 0 &&
+                    readyPhotoCount < Math.min(selectedImages.length, 12) && (
+                      <span className="ml-1 px-1.5 py-0.5 rounded bg-white/20 text-[11px] font-medium tabular-nums">
+                        {readyPhotoCount}/{Math.min(selectedImages.length, 12)}
+                      </span>
+                    )}
+                </button>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      checked={includeTextCardOnShare}
+                      onChange={(e) => setIncludeTextCardOnShare(e.target.checked)}
+                      className="rounded border-slate-300 accent-[#0D6E6E]"
+                    />
+                    <span>Kèm thẻ thông tin chữ ở ảnh đầu (gửi 1 phát đủ cả chữ + ảnh)</span>
+                  </label>
+                  {includeTextCardOnShare && textCardPreviewUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setShowTextCardPreview((v) => !v)}
+                      className="text-[11px] font-semibold text-[#0D6E6E] hover:underline shrink-0"
+                    >
+                      {showTextCardPreview ? 'Ẩn thẻ chữ' : 'Xem thẻ chữ'}
+                    </button>
+                  )}
+                </div>
+
+                {showTextCardPreview && includeTextCardOnShare && textCardPreviewUrl && (
+                  <div className="p-2 rounded-lg bg-white border border-slate-200">
+                    <img
+                      src={textCardPreviewUrl}
+                      alt="Thẻ thông tin chữ gửi kèm"
+                      className="w-full max-h-56 object-contain rounded"
+                    />
+                  </div>
+                )}
+
+                {selectedImages.length > 0 && (
+                  <p className="text-[11px] text-slate-600 leading-snug">
+                    Chọn Zalo trong hộp chia sẻ để gửi 1 phát gồm Thẻ thông tin chữ + toàn bộ{' '}
+                    {selectedImages.length} ảnh gốc riêng lẻ (khách bấm từng ảnh xem rõ nét).
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Primary 2-Button Copy Bar: 1. Copy chữ  |  2. Copy toàn bộ ảnh phòng */}
             <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+              {!canNativeShare && (
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  Mở bằng Safari / điện thoại để dùng nút &ldquo;Gửi 1 chạm (Chữ + tất cả ảnh gốc)&rdquo;, hoặc dùng 2 nút Copy bên dưới trên máy tính.
+                </p>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
@@ -896,26 +1072,6 @@ export default function ZaloSendModal({ rooms, onClose }) {
                 </button>
               )}
 
-              {canNativeShare && selectedImages.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleNativeShare}
-                  disabled={isSharingNative}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-60"
-                >
-                  {isSharingNative ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Share2 className="w-3.5 h-3.5 text-[#0D6E6E]" />
-                  )}
-                  <span>
-                    {isSharingNative
-                      ? 'Đang mở chia sẻ...'
-                      : `Chia sẻ ${selectedImages.length} ảnh gốc`}
-                  </span>
-                </button>
-              )}
-
               <button
                 type="button"
                 onClick={handleSaveSend}
@@ -974,7 +1130,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
                       if (selectedImageIds.length > 0) {
                         setSelectedImageIds([]);
                       } else {
-                        setSelectedImageIds(allImages.slice(0, 12).map((i) => i.id));
+                        setSelectedImageIds(allImages.map((i) => i.id));
                       }
                     }}
                     className="text-[11px] font-medium px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
