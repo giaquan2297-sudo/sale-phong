@@ -1092,7 +1092,7 @@ async function fetchPublicSheetRangeRows(spreadsheetId, tabGid, rangeA1) {
     throw new Error(`Không thể tải tab gid=${tabGid} (${rangeA1}, HTTP ${resp.status}). Hãy đảm bảo Google Sheet đã bật quyền xem công khai.`);
   }
   const text = await resp.text();
-  if (!text || isHtmlErrorResponse(text)) {
+  if (!text || isHtmlErrorResponse(resp, text)) {
     throw new Error(`Google Sheet (gid=${tabGid}) đang bật quyền riêng tư hoặc yêu cầu đăng nhập.`);
   }
   return parseCsvRows(text);

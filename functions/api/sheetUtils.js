@@ -693,8 +693,8 @@ export async function fetchSpreadsheetTabs(spreadsheetId) {
   }
 }
 
-function isHtmlErrorResponse(resp, body) {
-  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+export function isHtmlErrorResponse(resp, body) {
+  const contentType = (resp?.headers?.get('content-type') || '').toLowerCase();
   const trimmed = String(body || '').trimStart();
   return (
     !resp.ok ||
