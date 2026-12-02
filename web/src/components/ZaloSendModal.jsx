@@ -14,18 +14,18 @@ import {
   Download,
   ExternalLink,
   Loader2,
-  Sparkles,
-  Eye,
+  ArrowRight,
+  RotateCcw,
+  FileText,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { formatPrice } from '../utils/format';
 import {
   buildZaloMessage,
-  buildZaloRichHtml,
-  copyImageToClipboard,
-  copyMessageAndImagesToClipboard,
-  downloadBlobAsFile,
-  renderZaloCompositeCard,
+  copySingleImageToClipboard,
+  copyZaloTextToClipboard,
+  downloadImagesIndividually,
+  imageToPngBlob,
   shareMessageAndImagesNative,
 } from '../utils/zaloMessage';
 import { useToast } from './Toast';
@@ -79,38 +79,31 @@ export default function ZaloSendModal({ rooms, onClose }) {
 
   const [messageText, setMessageText] = useState('');
   const [messageEdited, setMessageEdited] = useState(false);
-  const [copiedMode, setCopiedMode] = useState(null); // null | 'all' | 'text'
-  const [isCopyingAll, setIsCopyingAll] = useState(false);
-  const [copiedImageId, setCopiedImageId] = useState(null);
+  const [completedKeys, setCompletedKeys] = useState([]); // ['text', 'img-123', ...]
+  const [busyStepKey, setBusyStepKey] = useState(null);
+  const [lastCopyFeedback, setLastCopyFeedback] = useState('');
+  const [downloadProgress, setDownloadProgress] = useState(null); // null | { done, total }
   const [copiedCartUrl, setCopiedCartUrl] = useState(false);
   const [savedSend, setSavedSend] = useState(false);
 
-  const [compositeBlob, setCompositeBlob] = useState(null);
-  const [compositePreviewUrl, setCompositePreviewUrl] = useState('');
-  const [showCompositePreview, setShowCompositePreview] = useState(false);
+  // Background pre-cache map: img.id -> Promise<PNG Blob>
+  const pngCacheRef = useRef(new Map());
 
   useEffect(() => {
     setResolvedRooms(rooms || []);
     setCreatedCartUrl('');
     cartUrlRef.current = '';
-    setCompositeBlob(null);
-    setShowCompositePreview(false);
+    setCompletedKeys([]);
+    setLastCopyFeedback('');
+    pngCacheRef.current = new Map();
   }, [rooms]);
 
-  // Clean up preview ObjectURL
-  useEffect(() => {
-    return () => {
-      if (compositePreviewUrl) URL.revokeObjectURL(compositePreviewUrl);
-    };
-  }, [compositePreviewUrl]);
-
-  // Auto-resolve Drive photos when opening modal for rooms with drive_url but empty images
+  // Auto-resolve Drive photos when opening modal for rooms without cached images
   useEffect(() => {
     let cancelled = false;
     const needHydration = (rooms || []).filter(
       (r) => (!r.images || r.images.length === 0) && (r.drive_url || r.id)
     );
-    // Prioritize rooms that explicitly have drive_url, or check up to 5 rooms missing images
     const targets = needHydration
       .filter((r) => r.drive_url)
       .concat(needHydration.filter((r) => !r.drive_url))
@@ -141,34 +134,61 @@ export default function ZaloSendModal({ rooms, onClose }) {
     };
   }, [rooms]);
 
-  // Collect all images across resolvedRooms & default-select up to 9 (max 6 per room)
+  // Flatten all images with roomCode metadata for clean file naming
   const allImages = useMemo(() => {
     const list = [];
     resolvedRooms.forEach((r) => {
       (r.images || []).forEach((img) => {
-        list.push(img);
+        list.push({ ...img, roomCode: r.code || '' });
       });
     });
     return list;
   }, [resolvedRooms]);
 
+  // Auto-select up to 12 photos across rooms by default
   useEffect(() => {
     const defaults = [];
-    for (const r of resolvedRooms) {
-      const imgs = r.images || [];
-      for (const img of imgs.slice(0, 6)) {
-        if (defaults.length < 9) {
-          defaults.push(img.id);
-        }
-      }
+    for (const img of allImages.slice(0, 12)) {
+      defaults.push(img.id);
     }
     setSelectedImageIds(defaults);
-  }, [resolvedRooms]);
+  }, [allImages]);
 
   const selectedImages = useMemo(
     () => allImages.filter((img) => selectedImageIds.includes(img.id)),
     [allImages, selectedImageIds]
   );
+
+  // Pre-cache up to 9 selected images as PNG in small batches of 2 so clipboard copy is instant (<10ms)
+  useEffect(() => {
+    let cancelled = false;
+    const toWarm = selectedImages.slice(0, 9);
+    if (toWarm.length === 0) return undefined;
+
+    (async () => {
+      for (let i = 0; i < toWarm.length; i += 2) {
+        if (cancelled) return;
+        const batch = toWarm.slice(i, i + 2);
+        await Promise.allSettled(
+          batch.map((img) => {
+            if (!pngCacheRef.current.has(img.id)) {
+              const p = imageToPngBlob(img).catch((err) => {
+                pngCacheRef.current.delete(img.id);
+                throw err;
+              });
+              pngCacheRef.current.set(img.id, p);
+              return p;
+            }
+            return pngCacheRef.current.get(img.id);
+          })
+        );
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedImages]);
 
   useEffect(() => {
     if (!messageEdited) {
@@ -198,6 +218,39 @@ export default function ZaloSendModal({ rooms, onClose }) {
   );
 
   const totalImages = allImages.length;
+
+  // Ordered Fast-Paste Queue: Step 1 = Text, Steps 2..N = Each selected full-res image
+  const queueSteps = useMemo(() => {
+    const steps = [
+      {
+        key: 'text',
+        type: 'text',
+        stepNum: 1,
+        pillLabel: 'Chữ',
+      },
+    ];
+    selectedImages.forEach((img, idx) => {
+      steps.push({
+        key: `img-${img.id}`,
+        type: 'image',
+        stepNum: idx + 2,
+        imgIndex: idx,
+        pillLabel: `Ảnh ${idx + 1}`,
+        image: img,
+      });
+    });
+    return steps;
+  }, [selectedImages]);
+
+  const completedSet = useMemo(() => new Set(completedKeys), [completedKeys]);
+  const nextStep = useMemo(
+    () => queueSteps.find((s) => !completedSet.has(s.key)) || null,
+    [queueSteps, completedSet]
+  );
+
+  const markCompleted = (key) => {
+    setCompletedKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+  };
 
   const ensurePublicAlbumUrl = async () => {
     if (!options.includePhotoLink) return '';
@@ -235,96 +288,12 @@ export default function ZaloSendModal({ rooms, onClose }) {
     return txt;
   };
 
-  const updateCompositePreview = (blob) => {
-    if (!blob) return;
-    setCompositeBlob(blob);
-    setCompositePreviewUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return URL.createObjectURL(blob);
-    });
-  };
-
-  const handleCopyAllOneClick = async () => {
-    if (isCopyingAll) return;
-    setIsCopyingAll(true);
+  const executeCopyStep = async (step) => {
+    if (!step || busyStepKey) return;
+    setBusyStepKey(step.key);
 
     try {
-      const result = await copyMessageAndImagesToClipboard({
-        getBundle: async () => {
-          let albumUrl = '';
-          if (options.includePhotoLink && (totalImages > 0 || resolvedRooms.length > 0)) {
-            try {
-              albumUrl = await ensurePublicAlbumUrl();
-            } catch {
-              albumUrl = cartUrlRef.current || '';
-            }
-          }
-          const finalText = composeFinalMessage(albumUrl);
-          const pngBlob = await renderZaloCompositeCard({
-            messageText: finalText,
-            rooms: resolvedRooms,
-            images: selectedImages,
-          });
-          const html = buildZaloRichHtml(finalText, selectedImages, window.location.origin);
-          return {
-            pngBlob,
-            text: finalText,
-            html,
-            albumUrl,
-            imageCount: selectedImages.length,
-          };
-        },
-      });
-
-      updateCompositePreview(result.pngBlob);
-      setCopiedMode('all');
-      setTimeout(() => setCopiedMode((curr) => (curr === 'all' ? null : curr)), 3200);
-
-      if (result.mode === 'all' || result.mode === 'image_and_text') {
-        toast(
-          selectedImages.length > 0
-            ? `Đã copy trọn bộ (${selectedImages.length} ảnh + thông tin) — bấm Ctrl+V / Cmd+V vào Zalo để gửi ngay!`
-            : 'Đã copy thẻ thông tin phòng — bấm Ctrl+V / Cmd+V vào Zalo để gửi!'
-        );
-      } else if (result.mode === 'image_only') {
-        toast(
-          'Đã copy ảnh gộp kèm đầy đủ thông tin + ảnh phòng — dán (Ctrl+V / Cmd+V) thẳng vào Zalo!'
-        );
-      } else {
-        toast('Đã copy nội dung chữ + link album ảnh vào clipboard!');
-      }
-    } catch (err) {
-      toast(err.message || 'Không copy được vào clipboard', 'error');
-    } finally {
-      setIsCopyingAll(false);
-    }
-  };
-
-  const handleCopyMessageOnly = async () => {
-    try {
-      let albumUrl = cartUrlRef.current || '';
-      if (options.includePhotoLink && !albumUrl) {
-        try {
-          albumUrl = await ensurePublicAlbumUrl();
-        } catch {
-          albumUrl = '';
-        }
-      }
-      const finalText = composeFinalMessage(albumUrl);
-      await navigator.clipboard.writeText(finalText);
-      setCopiedMode('text');
-      toast('Đã copy nội dung chữ + link album ảnh (không chứa số nhà & SĐT chủ nhà)');
-      setTimeout(() => setCopiedMode((curr) => (curr === 'text' ? null : curr)), 2200);
-    } catch {
-      toast('Không copy được tin nhắn, hãy bôi đen và Ctrl+C / Cmd+C', 'error');
-    }
-  };
-
-  const handlePreviewOrDownloadComposite = async (download = false) => {
-    setIsCopyingAll(true);
-    try {
-      let blob = compositeBlob;
-      if (!blob) {
+      if (step.type === 'text') {
         let albumUrl = cartUrlRef.current || '';
         if (options.includePhotoLink && !albumUrl) {
           try {
@@ -334,24 +303,70 @@ export default function ZaloSendModal({ rooms, onClose }) {
           }
         }
         const finalText = composeFinalMessage(albumUrl);
-        blob = await renderZaloCompositeCard({
-          messageText: finalText,
-          rooms: resolvedRooms,
-          images: selectedImages,
-        });
-        updateCompositePreview(blob);
-      }
-      if (download) {
-        const code = resolvedRooms[0]?.code ? `${resolvedRooms[0].code}-` : '';
-        downloadBlobAsFile(blob, `gui-zalo-${code}${Date.now()}.png`);
-        toast('Đã tải xuống ảnh gộp (Ảnh + Thông tin phòng)');
-      } else {
-        setShowCompositePreview((v) => !v);
+        await copyZaloTextToClipboard(finalText, selectedImages, window.location.origin);
+        markCompleted('text');
+        const msg =
+          selectedImages.length > 0
+            ? 'Đã copy Chữ (Text) — Dán (Ctrl+V / Cmd+V) vào Zalo, rồi bấm tiếp để copy Ảnh 1!'
+            : 'Đã copy Chữ (Text) — Dán (Ctrl+V / Cmd+V) vào Zalo!';
+        setLastCopyFeedback(msg);
+        toast(msg);
+      } else if (step.type === 'image' && step.image) {
+        let cachedPromise = pngCacheRef.current.get(step.image.id);
+        if (!cachedPromise) {
+          cachedPromise = imageToPngBlob(step.image).catch((err) => {
+            pngCacheRef.current.delete(step.image.id);
+            throw err;
+          });
+          pngCacheRef.current.set(step.image.id, cachedPromise);
+        }
+        await copySingleImageToClipboard(step.image, cachedPromise);
+        markCompleted(step.key);
+        const total = selectedImages.length;
+        const idxLabel = `${step.imgIndex + 1}/${total}`;
+        const msg =
+          step.imgIndex + 1 < total
+            ? `Đã copy Ảnh ${idxLabel} (ảnh gốc rõ nét) — Dán vào Zalo rồi bấm tiếp cho Ảnh ${step.imgIndex + 2}!`
+            : `Đã copy Ảnh ${idxLabel} — Đã đủ trọn bộ Chữ + ${total} ảnh riêng để gửi khách!`;
+        setLastCopyFeedback(msg);
+        toast(msg);
       }
     } catch (err) {
-      toast(err.message || 'Không tạo được ảnh gộp', 'error');
+      toast(err.message || 'Không copy được vào clipboard', 'error');
     } finally {
-      setIsCopyingAll(false);
+      setBusyStepKey(null);
+    }
+  };
+
+  const handlePrimaryQueueClick = async () => {
+    if (nextStep) {
+      await executeCopyStep(nextStep);
+    } else {
+      // Restart from Step 1
+      setCompletedKeys([]);
+      await executeCopyStep(queueSteps[0]);
+    }
+  };
+
+  const handleDownloadAllImages = async () => {
+    if (selectedImages.length === 0 || downloadProgress) return;
+    setDownloadProgress({ done: 0, total: selectedImages.length });
+    try {
+      const roomCode = resolvedRooms.length === 1 ? resolvedRooms[0]?.code || '' : '';
+      const res = await downloadImagesIndividually(
+        selectedImages,
+        roomCode,
+        (done, total) => setDownloadProgress({ done, total })
+      );
+      if (res.downloaded > 0) {
+        toast(
+          `Đã tải ${res.downloaded} ảnh gốc riêng lẻ — kéo thả cả cụm từ thư mục Tải về vào Zalo PC!`
+        );
+      } else {
+        toast('Không tải được ảnh nào, vui lòng thử lại', 'error');
+      }
+    } finally {
+      setDownloadProgress(null);
     }
   };
 
@@ -373,7 +388,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
       });
       toast(
         res.sharedFiles > 0
-          ? `Đã mở chia sẻ kèm ${res.sharedFiles} ảnh & tin nhắn`
+          ? `Đã mở chia sẻ kèm ${res.sharedFiles} ảnh gốc & tin nhắn`
           : 'Đã mở chia sẻ nội dung phòng'
       );
     } catch (err) {
@@ -409,24 +424,10 @@ export default function ZaloSendModal({ rooms, onClose }) {
     }
   };
 
-  const handleCopyImage = async (img) => {
-    try {
-      await copyImageToClipboard(img);
-      setCopiedImageId(img.id);
-      toast('Đã copy ảnh lẻ vào clipboard — bấm Ctrl+V / Cmd+V trong Zalo PC để dán!');
-      setTimeout(() => {
-        setCopiedImageId((curr) => (curr === img.id ? null : curr));
-      }, 2200);
-    } catch (err) {
-      toast(err.message, 'error');
-    }
-  };
-
   const toggleImageSelected = (imgId) => {
     setSelectedImageIds((prev) =>
       prev.includes(imgId) ? prev.filter((id) => id !== imgId) : [...prev, imgId]
     );
-    setCompositeBlob(null);
   };
 
   const createCustomerMutation = useMutation({
@@ -504,6 +505,20 @@ export default function ZaloSendModal({ rooms, onClose }) {
     (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
   const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
+  const totalSteps = queueSteps.length;
+  const primaryButtonLabel = (() => {
+    if (busyStepKey) return 'Đang chuẩn bị dữ liệu...';
+    if (!nextStep) {
+      return selectedImages.length > 0
+        ? `Đã copy đủ Chữ + ${selectedImages.length} ảnh (Bấm để làm lại từ Bước 1)`
+        : 'Đã copy Chữ (Bấm để copy lại)';
+    }
+    if (nextStep.type === 'text') {
+      return `Bước 1 / ${totalSteps}: Copy Chữ (Text)`;
+    }
+    return `Bước ${nextStep.stepNum} / ${totalSteps}: Copy Ảnh ${nextStep.imgIndex + 1} / ${selectedImages.length} (ảnh gốc rõ nét)`;
+  })();
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
       <div
@@ -519,7 +534,9 @@ export default function ZaloSendModal({ rooms, onClose }) {
             </h2>
             <p className="text-xs text-slate-500 flex items-center gap-1.5 mt-0.5">
               <ShieldCheck className="w-3.5 h-3.5 text-[#0D6E6E] shrink-0" />
-              <span>Tự động ẩn số nhà, ghi chú riêng và SĐT chủ nhà • 1 nút copy kèm ảnh + chữ</span>
+              <span>
+                Tách 2 thành phần riêng (Chữ trên + Từng ảnh gốc rõ nét bên dưới) • Ẩn số nhà & SĐT chủ nhà
+              </span>
             </p>
           </div>
           <button
@@ -533,26 +550,24 @@ export default function ZaloSendModal({ rooms, onClose }) {
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 overflow-y-auto flex-1">
-          {/* Left: Message composer & One-click Copy */}
-          <div className="p-4 sm:p-5 space-y-4 flex flex-col">
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="zalo-customer-select"
-                  className="text-xs font-semibold text-slate-700"
-                >
-                  Khách hàng nhận tin (để lưu lịch sử gửi)
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setShowNewCustomer((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-[#0D6E6E] hover:underline"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  <span>{showNewCustomer ? 'Chọn khách có sẵn' : 'Thêm khách nhanh'}</span>
-                </button>
-              </div>
+          {/* Left: Thành phần 1 — Chữ (Text) & Fast-Paste Queue */}
+          <div className="p-4 sm:p-5 space-y-3.5 flex flex-col">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-[#0D6E6E]">
+                <FileText className="w-3.5 h-3.5" />
+                <span>Thành phần 1: Nội dung chữ (Text)</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowNewCustomer((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#0D6E6E] hover:underline"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{showNewCustomer ? 'Chọn khách có sẵn' : 'Thêm khách nhanh'}</span>
+              </button>
+            </div>
 
+            <div className="space-y-2">
               {showNewCustomer ? (
                 <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -641,12 +656,13 @@ export default function ZaloSendModal({ rooms, onClose }) {
                     id="zalo-customer-select"
                     value={selectedCustomerId}
                     onChange={(e) => setSelectedCustomerId(e.target.value)}
+                    aria-label="Khách hàng nhận tin"
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:border-[#0D6E6E]"
                   >
                     <option value="">
                       {customerSearch
                         ? `-- Chọn trong ${filteredCustomers.length} khách khớp --`
-                        : '-- Chọn khách hàng (tuỳ chọn) --'}
+                        : '-- Chọn khách hàng để lưu lịch sử (tuỳ chọn) --'}
                     </option>
                     {filteredCustomers.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -709,7 +725,6 @@ export default function ZaloSendModal({ rooms, onClose }) {
                     checked={options[key]}
                     onChange={(e) => {
                       setMessageEdited(false);
-                      setCompositeBlob(null);
                       setOptions((prev) => ({ ...prev, [key]: e.target.checked }));
                     }}
                     className="rounded border-slate-300 accent-[#0D6E6E]"
@@ -719,21 +734,18 @@ export default function ZaloSendModal({ rooms, onClose }) {
               ))}
             </div>
 
-            <div className="flex-1 flex flex-col min-h-[190px]">
+            <div className="flex-1 flex flex-col min-h-[165px]">
               <div className="flex items-center justify-between mb-1">
                 <label
                   htmlFor="zalo-message-textarea"
                   className="text-xs font-semibold text-slate-700"
                 >
-                  Nội dung tin nhắn Zalo
+                  Nội dung tin nhắn gửi khách
                 </label>
                 {messageEdited && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setMessageEdited(false);
-                      setCompositeBlob(null);
-                    }}
+                    onClick={() => setMessageEdited(false)}
                     className="text-xs text-[#0D6E6E] hover:underline"
                   >
                     Tạo lại theo mẫu
@@ -745,55 +757,94 @@ export default function ZaloSendModal({ rooms, onClose }) {
                 value={messageText}
                 onChange={(e) => {
                   setMessageEdited(true);
-                  setCompositeBlob(null);
                   setMessageText(e.target.value);
                 }}
-                className="flex-1 w-full rounded-lg border border-slate-300 p-3 text-sm leading-relaxed focus:outline-none focus:border-[#0D6E6E] min-h-[180px]"
+                className="flex-1 w-full rounded-lg border border-slate-300 p-3 text-sm leading-relaxed focus:outline-none focus:border-[#0D6E6E] min-h-[155px]"
               />
             </div>
 
-            {copiedMode && (
-              <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>
-                    {copiedMode === 'all'
-                      ? `Đã copy trọn bộ (${selectedImages.length} ảnh + thông tin) — bấm Ctrl+V / Cmd+V trong Zalo để gửi ngay!`
-                      : 'Đã copy chữ + link ảnh — bấm Ctrl+V / Cmd+V vào ô chat Zalo PC!'}
-                  </span>
-                </div>
-                {compositePreviewUrl && (
+            {/* Fast-Paste Queue: 1 Button Cycles Text -> Image 1 -> Image 2... */}
+            <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 space-y-2.5">
+              {/* Step Progress Pills */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {queueSteps.map((step) => {
+                  const isDone = completedSet.has(step.key);
+                  const isNext = nextStep?.key === step.key;
+                  const isBusy = busyStepKey === step.key;
+                  return (
+                    <button
+                      key={step.key}
+                      type="button"
+                      onClick={() => executeCopyStep(step)}
+                      disabled={Boolean(busyStepKey)}
+                      title={`Bấm để copy ${step.pillLabel}`}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors ${
+                        isDone
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : isNext
+                            ? 'bg-[#0D6E6E] text-white border-[#0D6E6E] ring-2 ring-[#0D6E6E]/25'
+                            : 'bg-white text-slate-600 border-slate-300 hover:border-[#0D6E6E]'
+                      }`}
+                    >
+                      {isBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : isDone ? (
+                        <Check className="w-3 h-3" />
+                      ) : isNext ? (
+                        <ArrowRight className="w-3 h-3" />
+                      ) : null}
+                      <span>
+                        {step.stepNum}. {step.pillLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+                {completedKeys.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setShowCompositePreview((v) => !v)}
-                    className="text-[11px] font-semibold text-emerald-700 underline shrink-0"
+                    onClick={() => {
+                      setCompletedKeys([]);
+                      setLastCopyFeedback('');
+                    }}
+                    title="Đặt lại tiến độ copy"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] text-slate-500 hover:text-slate-800 hover:bg-white"
                   >
-                    {showCompositePreview ? 'Ẩn ảnh gộp' : 'Xem ảnh gộp'}
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Làm lại</span>
                   </button>
                 )}
               </div>
-            )}
 
-            {showCompositePreview && compositePreviewUrl && (
-              <div className="p-2.5 rounded-lg border border-slate-200 bg-slate-50 space-y-2">
-                <div className="flex items-center justify-between text-xs font-medium text-slate-700">
-                  <span>Xem trước ảnh gộp (Ảnh + Thông tin gửi khách):</span>
-                  <button
-                    type="button"
-                    onClick={() => handlePreviewOrDownloadComposite(true)}
-                    className="inline-flex items-center gap-1 text-[#0D6E6E] hover:underline font-semibold"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Tải về (.png)</span>
-                  </button>
-                </div>
-                <img
-                  src={compositePreviewUrl}
-                  alt="Ảnh gộp gửi khách Zalo"
-                  className="w-full max-h-64 object-contain rounded-md border border-slate-200 bg-white"
-                />
-              </div>
-            )}
+              <button
+                type="button"
+                onClick={handlePrimaryQueueClick}
+                disabled={Boolean(busyStepKey)}
+                className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-white text-sm font-bold shadow-sm transition-colors disabled:opacity-70 ${
+                  !nextStep
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-[#0D6E6E] hover:bg-[#0A5858]'
+                }`}
+              >
+                {busyStepKey ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : !nextStep ? (
+                  <Check className="w-4 h-4" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                <span>{primaryButtonLabel}</span>
+              </button>
+
+              <p className="text-[11px] text-slate-600 leading-snug">
+                {lastCopyFeedback ? (
+                  <span className="font-medium text-emerald-700">{lastCopyFeedback}</span>
+                ) : (
+                  <span>
+                    Bấm nút trên để copy <strong>Chữ</strong> dán (Ctrl+V / Cmd+V) vào Zalo trước, rồi bấm tiếp ngay tại nút đó để dán từng <strong>ảnh gốc rõ nét</strong> ở dưới.
+                  </span>
+                )}
+              </p>
+            </div>
 
             {createdCartUrl && (
               <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs flex items-center justify-between gap-2">
@@ -832,117 +883,101 @@ export default function ZaloSendModal({ rooms, onClose }) {
               </div>
             )}
 
-            {/* One-Click Actions */}
-            <div className="space-y-2 pt-1">
+            {/* Secondary Actions */}
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={handleCopyAllOneClick}
-                disabled={isCopyingAll}
-                className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-white text-sm font-bold shadow-sm transition-colors disabled:opacity-70 ${
-                  copiedMode === 'all'
-                    ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : 'bg-[#0D6E6E] hover:bg-[#0A5858]'
+                onClick={() => executeCopyStep(queueSteps[0])}
+                disabled={Boolean(busyStepKey)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Chữ</span>
+              </button>
+
+              {selectedImages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleDownloadAllImages}
+                  disabled={Boolean(downloadProgress)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-60"
+                >
+                  {downloadProgress ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 text-[#0D6E6E]" />
+                  )}
+                  <span>
+                    {downloadProgress
+                      ? `Đang tải ${downloadProgress.done}/${downloadProgress.total}...`
+                      : `Tải ${selectedImages.length} ảnh riêng`}
+                  </span>
+                </button>
+              )}
+
+              {canNativeShare && (
+                <button
+                  type="button"
+                  onClick={handleNativeShare}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 text-xs font-semibold text-[#0D6E6E]"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>
+                    {selectedImages.length > 0
+                      ? `Gửi 1 chạm (Chữ + ${selectedImages.length} ảnh)`
+                      : 'Chia sẻ nhanh'}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleSaveSend}
+                disabled={!selectedCustomerId || recordSendMutation.isPending || savedSend}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors disabled:opacity-60 ${
+                  savedSend
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                    : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
                 }`}
               >
-                {isCopyingAll ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : copiedMode === 'all' ? (
-                  <Check className="w-4 h-4" />
-                ) : (
-                  <Sparkles className="w-4 h-4" />
-                )}
+                {savedSend ? <Check className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
                 <span>
-                  {isCopyingAll
-                    ? 'Đang gộp ảnh & thông tin...'
-                    : copiedMode === 'all'
-                      ? 'Đã copy tất cả — Dán (Ctrl+V / Cmd+V) vào Zalo!'
-                      : selectedImages.length > 0
-                        ? `Copy tất cả (Tin nhắn + ${selectedImages.length} ảnh)`
-                        : 'Copy tất cả (Thẻ thông tin phòng)'}
+                  {recordSendMutation.isPending
+                    ? 'Đang lưu...'
+                    : savedSend
+                      ? 'Đã lưu lịch sử'
+                      : 'Lưu lịch sử'}
                 </span>
               </button>
 
-              <div className="flex flex-wrap items-center gap-2">
+              {!createdCartUrl && (
                 <button
                   type="button"
-                  onClick={handleCopyMessageOnly}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
-                    copiedMode === 'text'
-                      ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                      : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
-                  }`}
+                  onClick={handleCreateCart}
+                  disabled={createCartMutation.isPending}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50"
                 >
-                  {copiedMode === 'text' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedMode === 'text' ? 'Đã copy chữ!' : 'Copy chữ + link ảnh'}</span>
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>{createCartMutation.isPending ? 'Đang tạo...' : 'Tạo link giỏ phòng'}</span>
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => handlePreviewOrDownloadComposite(false)}
-                  disabled={isCopyingAll}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>{showCompositePreview ? 'Ẩn ảnh gộp' : 'Xem ảnh gộp'}</span>
-                </button>
-
-                {canNativeShare && (
-                  <button
-                    type="button"
-                    onClick={handleNativeShare}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 text-xs font-semibold text-[#0D6E6E]"
-                  >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>Chia sẻ nhanh</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={handleSaveSend}
-                  disabled={!selectedCustomerId || recordSendMutation.isPending || savedSend}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors disabled:opacity-60 ${
-                    savedSend
-                      ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                      : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
-                  }`}
-                >
-                  {savedSend ? <Check className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
-                  <span>
-                    {recordSendMutation.isPending
-                      ? 'Đang lưu...'
-                      : savedSend
-                        ? 'Đã lưu lịch sử'
-                        : 'Lưu lịch sử'}
-                  </span>
-                </button>
-
-                {!createdCartUrl && (
-                  <button
-                    type="button"
-                    onClick={handleCreateCart}
-                    disabled={createCartMutation.isPending}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50"
-                  >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>{createCartMutation.isPending ? 'Đang tạo...' : 'Tạo link giỏ phòng'}</span>
-                  </button>
-                )}
-              </div>
+              )}
             </div>
           </div>
 
-          {/* Right: Photos & Pre-selection for One-Click Copy */}
+          {/* Right: Thành phần 2 — Từng ảnh gốc riêng lẻ */}
           <div className="p-4 sm:p-5 space-y-3 bg-slate-50/60">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold text-slate-700 uppercase tracking-wide">
-                  Ảnh gửi kèm ({selectedImages.length}/{totalImages} ảnh đã chọn)
+                <h3 className="text-xs font-bold text-[#0D6E6E] uppercase tracking-wide flex items-center gap-1.5">
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>
+                    Thành phần 2: Ảnh gốc riêng lẻ ({selectedImages.length}/{totalImages} đã chọn)
+                  </span>
                 </h3>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 mt-0.5">
                   {isHydratingPhotos
                     ? 'Đang tự động nạp ảnh phòng từ Drive...'
-                    : 'Bấm vào ảnh để bật/tắt khỏi gói gửi 1-chạm (hoặc tải ảnh gộp)'}
+                    : 'Chạm thẳng vào ảnh để copy ảnh gốc (hoặc bỏ tick để loại khỏi danh sách)'}
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
@@ -953,24 +988,14 @@ export default function ZaloSendModal({ rooms, onClose }) {
                       if (selectedImageIds.length > 0) {
                         setSelectedImageIds([]);
                       } else {
-                        setSelectedImageIds(allImages.slice(0, 9).map((i) => i.id));
+                        setSelectedImageIds(allImages.slice(0, 12).map((i) => i.id));
                       }
-                      setCompositeBlob(null);
                     }}
                     className="text-[11px] font-medium px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
                   >
-                    {selectedImageIds.length > 0 ? 'Bỏ chọn ảnh' : 'Chọn lại ảnh'}
+                    {selectedImageIds.length > 0 ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => handlePreviewOrDownloadComposite(true)}
-                  disabled={isCopyingAll}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-[#0D6E6E]"
-                >
-                  <Download className="w-3 h-3" />
-                  <span>Tải ảnh gộp</span>
-                </button>
               </div>
             </div>
 
@@ -1038,18 +1063,29 @@ export default function ZaloSendModal({ rooms, onClose }) {
                     {photoCount > 0 ? (
                       <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                         {room.images.map((img, idx) => {
-                          const isCopied = copiedImageId === img.id;
+                          const stepKey = `img-${img.id}`;
+                          const isCopied = completedSet.has(stepKey);
+                          const isCopyingThis = busyStepKey === stepKey;
                           const isSelected = selectedImageIds.includes(img.id);
+                          const selIdx = selectedImages.findIndex((s) => s.id === img.id);
+
                           return (
                             <div
                               key={img.id}
-                              onClick={() => toggleImageSelected(img.id)}
+                              onClick={() =>
+                                executeCopyStep({
+                                  key: stepKey,
+                                  type: 'image',
+                                  imgIndex: selIdx >= 0 ? selIdx : idx,
+                                  image: { ...img, roomCode: room.code || '' },
+                                })
+                              }
                               className={`relative group rounded-md overflow-hidden border aspect-square bg-slate-100 cursor-pointer ${
                                 isCopied
                                   ? 'border-emerald-500 ring-2 ring-emerald-500/30'
                                   : isSelected
-                                    ? 'border-[#0D6E6E] ring-2 ring-[#0D6E6E]/25'
-                                    : 'border-slate-200 opacity-65'
+                                    ? 'border-[#0D6E6E] ring-1 ring-[#0D6E6E]/30'
+                                    : 'border-slate-200 opacity-60'
                               }`}
                             >
                               <img
@@ -1059,40 +1095,37 @@ export default function ZaloSendModal({ rooms, onClose }) {
                                 decoding="async"
                                 className="w-full h-full object-cover"
                               />
-                              <span
-                                className={`absolute top-1.5 left-1.5 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold shadow-xs transition-colors ${
-                                  isSelected
-                                    ? 'bg-[#0D6E6E] text-white'
-                                    : 'bg-white/85 text-slate-400 border border-slate-300'
-                                }`}
-                              >
-                                {isSelected && <Check className="w-3 h-3" />}
-                              </span>
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleCopyImage(img);
+                                  toggleImageSelected(img.id);
                                 }}
-                                aria-label={`Copy ảnh lẻ ${idx + 1} phòng ${room.code || room.id}`}
-                                className={`absolute bottom-1 right-1 px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-1 transition-opacity ${
-                                  isCopied
-                                    ? 'bg-emerald-600 text-white opacity-100'
-                                    : 'bg-slate-900/75 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                aria-label={isSelected ? 'Bỏ chọn ảnh này' : 'Chọn ảnh này'}
+                                className={`absolute top-1.5 left-1.5 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold shadow-xs transition-colors ${
+                                  isSelected
+                                    ? 'bg-[#0D6E6E] text-white'
+                                    : 'bg-white/90 text-slate-400 border border-slate-300'
                                 }`}
                               >
-                                {isCopied ? (
-                                  <>
-                                    <Check className="w-3 h-3" />
-                                    <span>Đã copy</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="w-3 h-3" />
-                                    <span>Copy lẻ</span>
-                                  </>
-                                )}
+                                {isSelected && <Check className="w-3 h-3" />}
                               </button>
+
+                              {isCopied ? (
+                                <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold inline-flex items-center gap-0.5 shadow-xs">
+                                  <Check className="w-2.5 h-2.5" />
+                                  <span>Đã copy</span>
+                                </span>
+                              ) : (
+                                <span className="absolute inset-0 bg-slate-900/45 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center text-white text-[11px] font-semibold gap-1 pointer-events-none">
+                                  {isCopyingThis ? (
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                  ) : (
+                                    <Copy className="w-4 h-4" />
+                                  )}
+                                  <span>Copy ảnh {idx + 1}</span>
+                                </span>
+                              )}
                             </div>
                           );
                         })}

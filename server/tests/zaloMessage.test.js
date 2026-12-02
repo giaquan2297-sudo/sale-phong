@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildImageDownloadName,
   buildZaloMessage,
   buildZaloRichHtml,
   getImageFetchUrl,
@@ -71,4 +72,10 @@ test('getImageFetchUrl routes remote images via proxy and local images via url',
     getImageFetchUrl({ id: 9, room_id: 1, filename: 'photo-1.jpg', url: '/images/1/photo-1.jpg' }),
     '/images/1/photo-1.jpg'
   );
+});
+
+test('buildImageDownloadName creates clean numbered filenames per room code and mime type', () => {
+  assert.equal(buildImageDownloadName('P201', 0, 'image/jpeg'), 'phong-P201-anh-1.jpg');
+  assert.equal(buildImageDownloadName('A 302/T3', 2, 'image/png'), 'phong-A-302-T3-anh-3.png');
+  assert.equal(buildImageDownloadName('', 1, 'image/webp'), 'phong-anh-2.webp');
 });
