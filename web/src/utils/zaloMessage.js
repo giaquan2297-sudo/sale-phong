@@ -148,7 +148,7 @@ export function buildZaloRichHtml(messageText, images = [], origin = '') {
   return `<div style="font-family:sans-serif;font-size:14px;line-height:1.5;color:#0f172a;">${paragraphs}${imgTags ? `<div style="margin-top:8px;">${imgTags}</div>` : ''}</div>`;
 }
 
-async function fetchImageBlob(image, timeoutMs = 8000) {
+export async function fetchImageBlob(image, timeoutMs = 8000) {
   const url = getImageFetchUrl(image);
   if (!url) throw new Error('Thiếu URL ảnh');
 
@@ -163,11 +163,7 @@ async function fetchImageBlob(image, timeoutMs = 8000) {
   }
 }
 
-/**
- * Fetch an image and convert to full-resolution PNG Blob for reliable clipboard pasting.
- */
-export async function imageToPngBlob(image, timeoutMs = 8000) {
-  const srcBlob = await fetchImageBlob(image, timeoutMs);
+export async function blobToPngBlob(srcBlob) {
   const objectUrl = URL.createObjectURL(srcBlob);
   try {
     return await new Promise((resolve, reject) => {
@@ -189,6 +185,14 @@ export async function imageToPngBlob(image, timeoutMs = 8000) {
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+/**
+ * Fetch an image and convert to full-resolution PNG Blob for reliable clipboard pasting.
+ */
+export async function imageToPngBlob(image, timeoutMs = 8000) {
+  const srcBlob = await fetchImageBlob(image, timeoutMs);
+  return blobToPngBlob(srcBlob);
 }
 
 /**
@@ -274,28 +278,230 @@ export async function downloadImagesIndividually(images = [], roomCode = '', onP
   return { downloaded, failed };
 }
 
-export async function shareMessageAndImagesNative({ messageText, images = [], title = 'Thông tin phòng trọ' }) {
+function drawCardRect(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function wrapCardTextLine(ctx, text, maxWidth) {
+  if (!text) return [''];
+  const words = String(text).split(/\s+/);
+  const out = [];
+  let current = '';
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      if (current) out.push(current);
+      if (ctx.measureText(word).width <= maxWidth) {
+        current = word;
+      } else {
+        let part = '';
+        for (const ch of word) {
+          if (ctx.measureText(part + ch).width > maxWidth && part) {
+            out.push(part);
+            part = ch;
+          } else {
+            part += ch;
+          }
+        }
+        current = part;
+      }
+    }
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+/**
+ * Render a pure, crisp PNG text card (NO photos embedded) so Zalo Share always carries the info alongside individual photos.
+ */
+export async function renderTextInfoCardPng({ messageText, rooms = [] }) {
+  const W = 1080;
+  const PAD = 30;
+  const CONTENT_W = W - PAD * 2;
+  const HEADER_H = 92;
+  const BOX_PAD_X = 30;
+  const BOX_PAD_Y = 26;
+  const LINE_H = 38;
+  const TEXT_W = CONTENT_W - BOX_PAD_X * 2;
+
+  const measureCanvas = document.createElement('canvas');
+  const mCtx = measureCanvas.getContext('2d');
+  const styledLines = [];
+
+  for (const raw of String(messageText || '').split('\n')) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      styledLines.push({ text: '', kind: 'blank' });
+      continue;
+    }
+    const isRoomTitle = /^(\d+\.\s*)?\[[^\]]+\]|^(\d+\.\s+)?(Phòng|Studio|1N1K|2N1K|Chung cư|Nhà|Gác xép|Duplex|Khép kín)/i.test(trimmed);
+    const isPriceLine = /^•\s*Giá:/i.test(trimmed);
+    const isAlbumLine = /^📸/.test(trimmed);
+    mCtx.font =
+      isRoomTitle || isPriceLine
+        ? '700 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif'
+        : '400 25px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+
+    for (const wLine of wrapCardTextLine(mCtx, trimmed, TEXT_W)) {
+      styledLines.push({
+        text: wLine,
+        kind: isRoomTitle ? 'title' : isPriceLine ? 'price' : isAlbumLine ? 'link' : 'body',
+      });
+    }
+  }
+
+  const boxTop = HEADER_H + 24;
+  const maxLines = Math.floor((2400 - boxTop - PAD - BOX_PAD_Y * 2) / LINE_H);
+  const displayLines = styledLines.slice(0, Math.max(4, maxLines));
+  const textBoxH = Math.max(220, BOX_PAD_Y * 2 + Math.max(1, displayLines.length) * LINE_H);
+  const H = Math.min(2400, Math.max(380, boxTop + textBoxH + PAD));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#0D6E6E';
+  ctx.fillRect(0, 0, W, HEADER_H);
+
+  const firstRoom = rooms[0] || {};
+  const headerTitle =
+    rooms.length > 1
+      ? `Thông tin ${rooms.length} phòng gợi ý tại Hà Nội`
+      : `${firstRoom.code ? `[${firstRoom.code}] ` : ''}${firstRoom.street ? `${firstRoom.street}, ` : ''}${firstRoom.district || 'Hà Nội'}`;
+  const headerSub =
+    rooms.length === 1 && firstRoom.price
+      ? `Giá: ${formatPrice(firstRoom.price)}/tháng${firstRoom.area_m2 ? ` • ${firstRoom.area_m2}m²` : ''} • Xem ảnh gốc ở các ảnh tiếp theo`
+      : 'Chi tiết phòng trọ • Xem ảnh thực tế ở các ảnh tiếp theo';
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '700 28px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(headerTitle.slice(0, 56), PAD, 42);
+
+  ctx.fillStyle = '#CCFBF1';
+  ctx.font = '500 20px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(headerSub, PAD, 73);
+
+  ctx.save();
+  drawCardRect(ctx, PAD, boxTop, CONTENT_W, textBoxH, 16);
+  ctx.fillStyle = '#F8FAFC';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#CBD5E1';
+  ctx.stroke();
+  ctx.restore();
+
+  let cursorY = boxTop + BOX_PAD_Y + 26;
+  for (const item of displayLines) {
+    if (item.kind === 'blank') {
+      cursorY += LINE_H * 0.65;
+      continue;
+    }
+    if (item.kind === 'title') {
+      ctx.fillStyle = '#0F172A';
+      ctx.font = '700 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+    } else if (item.kind === 'price') {
+      ctx.fillStyle = '#0D6E6E';
+      ctx.font = '700 26px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+    } else if (item.kind === 'link') {
+      ctx.fillStyle = '#0369A1';
+      ctx.font = '600 23px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+    } else {
+      ctx.fillStyle = '#1E293B';
+      ctx.font = '400 25px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+    }
+    ctx.fillText(item.text, PAD + BOX_PAD_X, cursorY);
+    cursorY += LINE_H;
+  }
+
+  return await new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('Không thể tạo thẻ thông tin chữ'));
+    }, 'image/png');
+  });
+}
+
+export async function shareMessageAndImagesNative({
+  messageText,
+  rooms = [],
+  images = [],
+  preloadedBlobs = null,
+  includeTextCardImage = true,
+  title = 'Thông tin phòng trọ',
+}) {
   if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
     throw new Error('Thiết bị không hỗ trợ chia sẻ trực tiếp');
   }
 
-  const settled = await Promise.allSettled((images || []).slice(0, 9).map((img) => fetchImageBlob(img)));
+  // Always copy plain text to clipboard in background so user can also Cmd+V text if desired
+  if (navigator.clipboard?.writeText && messageText) {
+    navigator.clipboard.writeText(String(messageText)).catch(() => {});
+  }
+
+  const photoLimit = includeTextCardImage ? 8 : 9;
+  const targetImgs = (images || []).slice(0, photoLimit);
+
+  const [textCardResult, photoResults] = await Promise.all([
+    includeTextCardImage
+      ? renderTextInfoCardPng({ messageText, rooms }).catch(() => null)
+      : Promise.resolve(null),
+    Promise.allSettled(
+      targetImgs.map(async (img) => {
+        const cached = preloadedBlobs?.get(img.id);
+        if (cached) {
+          try {
+            return await cached;
+          } catch {
+            // fallback to fresh fetch
+          }
+        }
+        return await fetchImageBlob(img);
+      })
+    ),
+  ]);
+
   const files = [];
-  settled.forEach((res, idx) => {
+  let includedTextCard = false;
+  if (textCardResult) {
+    files.push(new File([textCardResult], '00-thong-tin-phong.png', { type: 'image/png' }));
+    includedTextCard = true;
+  }
+
+  let photoCount = 0;
+  photoResults.forEach((res, idx) => {
     if (res.status === 'fulfilled' && res.value) {
       const mime = res.value.type || 'image/jpeg';
-      const filename = buildImageDownloadName('', idx, mime);
+      const filename = buildImageDownloadName(targetImgs[idx]?.roomCode || '', idx, mime);
       files.push(new File([res.value], filename, { type: mime }));
+      photoCount++;
     }
   });
 
   if (files.length > 0 && navigator.canShare?.({ files })) {
     await navigator.share({ title, text: messageText, files });
-    return { sharedFiles: files.length };
+    return { sharedFiles: files.length, photoCount, includedTextCard };
   }
 
   await navigator.share({ title, text: messageText });
-  return { sharedFiles: 0 };
+  return { sharedFiles: 0, photoCount: 0, includedTextCard: false };
 }
 
 export function downloadBlobAsFile(blob, filename = 'phong-tro-anh.png') {

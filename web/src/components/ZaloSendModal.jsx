@@ -21,10 +21,12 @@ import {
 import { api } from '../api/client';
 import { formatPrice } from '../utils/format';
 import {
+  blobToPngBlob,
   buildZaloMessage,
   copySingleImageToClipboard,
   copyZaloTextToClipboard,
   downloadImagesIndividually,
+  fetchImageBlob,
   imageToPngBlob,
   shareMessageAndImagesNative,
 } from '../utils/zaloMessage';
@@ -83,10 +85,13 @@ export default function ZaloSendModal({ rooms, onClose }) {
   const [busyStepKey, setBusyStepKey] = useState(null);
   const [lastCopyFeedback, setLastCopyFeedback] = useState('');
   const [downloadProgress, setDownloadProgress] = useState(null); // null | { done, total }
+  const [includeTextCardOnShare, setIncludeTextCardOnShare] = useState(true);
+  const [isSharingNative, setIsSharingNative] = useState(false);
   const [copiedCartUrl, setCopiedCartUrl] = useState(false);
   const [savedSend, setSavedSend] = useState(false);
 
-  // Background pre-cache map: img.id -> Promise<PNG Blob>
+  // Shared background caches: raw image blobs (for fast 1-tap Share) + PNG blobs (for instant Clipboard paste)
+  const rawBlobCacheRef = useRef(new Map());
   const pngCacheRef = useRef(new Map());
 
   useEffect(() => {
@@ -95,6 +100,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
     cartUrlRef.current = '';
     setCompletedKeys([]);
     setLastCopyFeedback('');
+    rawBlobCacheRef.current = new Map();
     pngCacheRef.current = new Map();
   }, [rooms]);
 
@@ -179,7 +185,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
     [allImages, selectedImageIds]
   );
 
-  // Pre-cache up to 9 selected images as PNG in small batches of 2 so clipboard copy is instant (<10ms)
+  // Pre-cache up to 9 selected images (raw blob -> PNG) in batches of 2 so 1-tap Share & Clipboard are instant
   useEffect(() => {
     let cancelled = false;
     const toWarm = selectedImages.slice(0, 9);
@@ -191,13 +197,22 @@ export default function ZaloSendModal({ rooms, onClose }) {
         const batch = toWarm.slice(i, i + 2);
         await Promise.allSettled(
           batch.map((img) => {
-            if (!pngCacheRef.current.has(img.id)) {
-              const p = imageToPngBlob(img).catch((err) => {
-                pngCacheRef.current.delete(img.id);
+            if (!rawBlobCacheRef.current.has(img.id)) {
+              const rawP = fetchImageBlob(img).catch((err) => {
+                rawBlobCacheRef.current.delete(img.id);
                 throw err;
               });
-              pngCacheRef.current.set(img.id, p);
-              return p;
+              rawBlobCacheRef.current.set(img.id, rawP);
+            }
+            if (!pngCacheRef.current.has(img.id)) {
+              const pngP = rawBlobCacheRef.current
+                .get(img.id)
+                .then((blob) => blobToPngBlob(blob))
+                .catch((err) => {
+                  pngCacheRef.current.delete(img.id);
+                  throw err;
+                });
+              pngCacheRef.current.set(img.id, pngP);
             }
             return pngCacheRef.current.get(img.id);
           })
@@ -391,6 +406,8 @@ export default function ZaloSendModal({ rooms, onClose }) {
   };
 
   const handleNativeShare = async () => {
+    if (isSharingNative) return;
+    setIsSharingNative(true);
     try {
       let albumUrl = cartUrlRef.current || '';
       if (options.includePhotoLink && !albumUrl) {
@@ -403,18 +420,27 @@ export default function ZaloSendModal({ rooms, onClose }) {
       const finalText = composeFinalMessage(albumUrl);
       const res = await shareMessageAndImagesNative({
         messageText: finalText,
+        rooms: resolvedRooms,
         images: selectedImages,
+        preloadedBlobs: rawBlobCacheRef.current,
+        includeTextCardImage: includeTextCardOnShare,
         title: `Gửi thông tin ${resolvedRooms.length} phòng trọ`,
       });
-      toast(
-        res.sharedFiles > 0
-          ? `Đã mở chia sẻ kèm ${res.sharedFiles} ảnh gốc & tin nhắn`
-          : 'Đã mở chia sẻ nội dung phòng'
-      );
+      if (res.sharedFiles > 0) {
+        toast(
+          res.includedTextCard
+            ? `Đã mở gửi 1 chạm: Thẻ thông tin chữ + ${res.photoCount} ảnh gốc (đã copy sẵn chữ!)`
+            : `Đã mở chia sẻ kèm ${res.sharedFiles} ảnh gốc (đã copy sẵn chữ!)`
+        );
+      } else {
+        toast('Đã mở chia sẻ nội dung phòng');
+      }
     } catch (err) {
       if (err?.name !== 'AbortError') {
         toast(err.message || 'Thiết bị không hỗ trợ chia sẻ trực tiếp', 'error');
       }
+    } finally {
+      setIsSharingNative(false);
     }
   };
 
@@ -783,8 +809,47 @@ export default function ZaloSendModal({ rooms, onClose }) {
               />
             </div>
 
+            {/* Prominent 1-Tap Native Share (Text Card + Text + Full-res Individual Photos) */}
+            {canNativeShare && (
+              <div className="rounded-xl border-2 border-[#0D6E6E]/40 bg-teal-50/80 p-3 space-y-2">
+                <button
+                  type="button"
+                  onClick={handleNativeShare}
+                  disabled={isSharingNative}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#0D6E6E] hover:bg-[#0A5858] text-white text-sm font-bold shadow-sm transition-colors disabled:opacity-70"
+                >
+                  {isSharingNative ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Share2 className="w-4 h-4" />
+                  )}
+                  <span>
+                    {isSharingNative
+                      ? 'Đang chuẩn bị Chữ & Ảnh...'
+                      : selectedImages.length > 0
+                        ? `Gửi 1 chạm (Chữ + ${selectedImages.length} ảnh gốc)`
+                        : 'Gửi 1 chạm qua Zalo'}
+                  </span>
+                </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={includeTextCardOnShare}
+                      onChange={(e) => setIncludeTextCardOnShare(e.target.checked)}
+                      className="rounded border-slate-300 accent-[#0D6E6E]"
+                    />
+                    <span>Kèm thẻ ảnh chữ đầu tiên (gửi 1 phát đủ cả chữ + ảnh)</span>
+                  </label>
+                  <span className="text-[10px] text-[#0D6E6E]">
+                    + Tự copy sẵn Chữ (bấm Dán nếu muốn thêm text)
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* Fast-Paste Queue: 1 Button Cycles Text -> Image 1 -> Image 2... */}
-            <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 space-y-2.5">
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
               {/* Step Progress Pills */}
               <div className="flex flex-wrap items-center gap-1.5">
                 {queueSteps.map((step) => {
@@ -931,21 +996,6 @@ export default function ZaloSendModal({ rooms, onClose }) {
                     {downloadProgress
                       ? `Đang tải ${downloadProgress.done}/${downloadProgress.total}...`
                       : `Tải ${selectedImages.length} ảnh riêng`}
-                  </span>
-                </button>
-              )}
-
-              {canNativeShare && (
-                <button
-                  type="button"
-                  onClick={handleNativeShare}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 text-xs font-semibold text-[#0D6E6E]"
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>
-                    {selectedImages.length > 0
-                      ? `Gửi 1 chạm (Chữ + ${selectedImages.length} ảnh)`
-                      : 'Chia sẻ nhanh'}
                   </span>
                 </button>
               )}
