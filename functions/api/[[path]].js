@@ -2151,18 +2151,6 @@ export async function onRequest(context) {
     });
   }
 
-  // 2. Ensure D1 Database is available
-  const db = env.DB;
-  if (!db) {
-    return errorResponse('Cloudflare D1 Database binding "DB" is not connected.', 500);
-  }
-
-  try {
-    await ensureSchema(db);
-  } catch (err) {
-    return errorResponse(`Lỗi khởi tạo cơ sở dữ liệu: ${err.message}`, 500);
-  }
-
   const withEdgeCache = async (ttlSeconds, producer) => {
     const cache = typeof caches !== 'undefined' ? caches.default : null;
     const bypass = url.searchParams.has('nocache');
@@ -2179,7 +2167,7 @@ export async function onRequest(context) {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': `public, max-age=${Math.min(30, ttlSeconds)}, s-maxage=${ttlSeconds}`,
+        'Cache-Control': `public, max-age=${Math.min(3600, ttlSeconds)}, s-maxage=${ttlSeconds}`,
         'Access-Control-Allow-Origin': '*',
       },
     });
@@ -2193,6 +2181,150 @@ export async function onRequest(context) {
     }
     return resp;
   };
+
+  if (resource === 'geocode' && request.method === 'GET') {
+    const rawQ = String(url.searchParams.get('q') || '').trim();
+    if (rawQ.length < 2) return jsonResponse({ items: [] });
+
+    return withEdgeCache(86400, async () => {
+      const inHanoi = (lat, lng) =>
+        Number.isFinite(lat) && Number.isFinite(lng) && lat >= 20.75 && lat <= 21.35 && lng >= 105.45 && lng <= 106.05;
+
+      const classifyCategory = (text, osmKey = '', osmVal = '') => {
+        const s = `${text} ${osmKey} ${osmVal}`.toLowerCase();
+        if (/(university|college|school|đại học|học viện|trường|trung học|tiểu học|mầm non|kindergarten)/i.test(s)) {
+          return 'university';
+        }
+        if (/(shop|cafe|coffee|restaurant|supermarket|mall|market|convenience|pharmacy|store|cửa hàng|siêu thị|quán|chợ|winmart|circle k|highlands|phúc long|trà sữa|bún|phở|cơm)/i.test(s)) {
+          return 'shop';
+        }
+        if (/(building|apartments|office|tower|hospital|clinic|tòa nhà|toà nhà|chung cư|bệnh viện|landmark|complex|center|plaza|keangnam|vincom|lotte|times city|royal city)/i.test(s)) {
+          return 'building';
+        }
+        if (/(highway|street|road|alley|suburb|quarter|ward|ngõ|ngách|hẻm|đường|phố|phường)/i.test(s)) {
+          return 'street';
+        }
+        return 'place';
+      };
+
+      const fetchJsonWithTimeout = async (targetUrl, headers = {}, timeoutMs = 4500) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          const r = await fetch(targetUrl, { headers, signal: ctrl.signal });
+          if (!r.ok) return null;
+          return await r.json();
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      const strippedQ = rawQ.replace(/^(tòa nhà|toà nhà|tòa|toà|chung cư|cửa hàng|quán)\s+/i, '').trim();
+      const queriesToFetch = [
+        {
+          type: 'photon',
+          url: `https://photon.komoot.io/api/?q=${encodeURIComponent(rawQ)}&lat=21.0285&lon=105.8342&bbox=105.45,20.75,106.05,21.35&limit=8`,
+        },
+        {
+          type: 'nominatim',
+          url: `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(`${rawQ}, Hà Nội`)}&format=jsonv2&countrycodes=vn&viewbox=105.45,21.35,106.05,20.75&bounded=1&addressdetails=1&limit=6&accept-language=vi`,
+        },
+      ];
+      if (strippedQ && strippedQ.length >= 2 && strippedQ.toLowerCase() !== rawQ.toLowerCase()) {
+        queriesToFetch.push({
+          type: 'photon',
+          url: `https://photon.komoot.io/api/?q=${encodeURIComponent(strippedQ)}&lat=21.0285&lon=105.8342&bbox=105.45,20.75,106.05,21.35&limit=6`,
+        });
+      }
+
+      const settled = await Promise.allSettled(
+        queriesToFetch.map(async (item) => {
+          const hdrs =
+            item.type === 'nominatim'
+              ? { 'User-Agent': 'SaleTroHanoiMap/1.0 (+https://sale-tro-hanoi.pages.dev)' }
+              : {};
+          const data = await fetchJsonWithTimeout(item.url, hdrs, 4500);
+          return { type: item.type, data };
+        })
+      );
+
+      const candidates = [];
+      for (const res of settled) {
+        if (res.status !== 'fulfilled' || !res.value?.data) continue;
+        const { type, data } = res.value;
+        if (type === 'photon') {
+          for (const f of data.features || []) {
+            const coords = f?.geometry?.coordinates || [];
+            const lng = Number(coords[0]);
+            const lat = Number(coords[1]);
+            if (!inHanoi(lat, lng)) continue;
+            const p = f.properties || {};
+            const name = String(p.name || [p.housenumber, p.street].filter(Boolean).join(' ') || p.street || p.district || rawQ).trim();
+            const subtitle = [p.street && p.street !== name ? p.street : '', p.district || p.city || '', p.county || '']
+              .filter(Boolean)
+              .join(', ');
+            candidates.push({
+              id: `ph-${p.osm_id || `${lat.toFixed(5)}-${lng.toFixed(5)}`}`,
+              name,
+              subtitle: subtitle || 'Hà Nội',
+              category: classifyCategory(`${name} ${subtitle}`, p.osm_key, p.osm_value),
+              lat,
+              lng,
+              source: 'photon',
+            });
+          }
+        } else if (type === 'nominatim' && Array.isArray(data)) {
+          for (const r of data) {
+            const lat = Number(r.lat);
+            const lng = Number(r.lon);
+            if (!inHanoi(lat, lng)) continue;
+            const parts = String(r.display_name || '').split(',').map((s) => s.trim()).filter(Boolean);
+            const name = String(r.name || parts[0] || rawQ).trim();
+            const subtitle = parts.slice(1, 4).join(', ') || 'Hà Nội';
+            candidates.push({
+              id: `nm-${r.place_id || `${lat.toFixed(5)}-${lng.toFixed(5)}`}`,
+              name,
+              subtitle,
+              category: classifyCategory(`${name} ${r.display_name || ''}`, r.category || r.class, r.type),
+              lat,
+              lng,
+              source: 'nominatim',
+            });
+          }
+        }
+      }
+
+      // Deduplicate places within ~80m
+      const unique = [];
+      for (const c of candidates) {
+        const isDup = unique.some((u) => {
+          const dLat = Math.abs(u.lat - c.lat);
+          const dLng = Math.abs(u.lng - c.lng);
+          return dLat < 0.00075 && dLng < 0.00075;
+        });
+        if (!isDup) {
+          unique.push(c);
+          if (unique.length >= 10) break;
+        }
+      }
+
+      return { items: unique };
+    });
+  }
+
+  // 2. Ensure D1 Database is available
+  const db = env.DB;
+  if (!db) {
+    return errorResponse('Cloudflare D1 Database binding "DB" is not connected.', 500);
+  }
+
+  try {
+    await ensureSchema(db);
+  } catch (err) {
+    return errorResponse(`Lỗi khởi tạo cơ sở dữ liệu: ${err.message}`, 500);
+  }
 
   try {
 

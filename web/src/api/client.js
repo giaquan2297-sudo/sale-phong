@@ -34,8 +34,9 @@ export const api = {
   createLead: (payload) =>
     request('/api/leads', { method: 'POST', body: JSON.stringify(payload) }),
 
-  // Health
+  // Health & Geocode
   health: () => request('/api/health'),
+  geocodePlaces: (q) => request(`/api/geocode?q=${encodeURIComponent(q)}`),
 
   // Rooms
   getRooms: (filters = {}) => {

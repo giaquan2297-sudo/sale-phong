@@ -57,6 +57,22 @@ export const HANOI_LANDMARKS = [
   { id: 'ho-hoan-kiem', name: 'Hồ Hoàn Kiếm / Phố Cổ', shortName: 'Hồ Hoàn Kiếm', category: 'hub', district: 'Hoàn Kiếm', lat: 21.0287, lng: 105.8523 },
   { id: 'aeon-ha-dong', name: 'Aeon Mall Hà Đông / Dương Nội', shortName: 'Aeon Mall Hà Đông', category: 'hub', district: 'Hà Đông', lat: 20.9901, lng: 105.7519 },
   { id: 'aeon-long-bien', name: 'Aeon Mall Long Biên / Cổ Linh', shortName: 'Aeon Mall Long Biên', category: 'hub', district: 'Long Biên', lat: 21.0273, lng: 105.8989 },
+  { id: 'lotte-lieu-giai', name: 'Lotte Center / Đào Tấn / Liễu Giai', shortName: 'Lotte Center Liễu Giai', category: 'building', district: 'Ba Đình', lat: 21.0322, lng: 105.8124 },
+  { id: 'vincom-nct', name: 'Vincom Center Nguyễn Chí Thanh', shortName: 'Vincom Nguyễn Chí Thanh', category: 'building', district: 'Đống Đa', lat: 21.0232, lng: 105.8091 },
+  { id: 'vincom-ba-trieu', name: 'Vincom Center Bà Triệu', shortName: 'Vincom Bà Triệu', category: 'building', district: 'Hai Bà Trưng', lat: 21.0114, lng: 105.8492 },
+  { id: 'vincom-tdh', name: 'Vincom Center Trần Duy Hưng / BigC Thăng Long', shortName: 'BigC / Vincom Trần Duy Hưng', category: 'building', district: 'Cầu Giấy', lat: 21.0067, lng: 105.7949 },
+  { id: 'discovery-cau-giay', name: 'Discovery Complex / 302 Cầu Giấy', shortName: 'Discovery Cầu Giấy', category: 'building', district: 'Cầu Giấy', lat: 21.0352, lng: 105.7945 },
+  { id: 'iph-xuan-thuy', name: 'Indochina Plaza (IPH) / Ngã tư Xuân Thủy', shortName: 'Indochina Plaza (IPH)', category: 'building', district: 'Cầu Giấy', lat: 21.0368, lng: 105.7824 },
+  { id: 'handico-pham-hung', name: 'Tòa nhà Handico Tower / Phạm Hùng', shortName: 'Tòa nhà Handico', category: 'building', district: 'Nam Từ Liêm', lat: 21.0178, lng: 105.7834 },
+  { id: 'bv-bach-mai', name: 'Bệnh viện Bạch Mai / Phương Mai', shortName: 'BV Bạch Mai', category: 'building', district: 'Đống Đa', lat: 21.0014, lng: 105.8406 },
+  { id: 'bv-viet-duc', name: 'Bệnh viện Việt Đức / Phủ Doãn', shortName: 'BV Việt Đức', category: 'building', district: 'Hoàn Kiếm', lat: 21.0285, lng: 105.8469 },
+  { id: 'bv-108', name: 'Bệnh viện Quân y 108 / Trần Hưng Đạo', shortName: 'BV Quân y 108', category: 'building', district: 'Hai Bà Trưng', lat: 21.0191, lng: 105.8599 },
+  { id: 'cho-nha-xanh', name: 'Chợ Nhà Xanh / Phan Văn Trường', shortName: 'Chợ Nhà Xanh', category: 'shop', district: 'Cầu Giấy', lat: 21.0389, lng: 105.7848 },
+  { id: 'cong-vien-cau-giay', name: 'Công viên Cầu Giấy / Thành Thái', shortName: 'Công viên Cầu Giấy', category: 'hub', district: 'Cầu Giấy', lat: 21.0268, lng: 105.7909 },
+  { id: 'vinhomes-smart-city', name: 'Vinhomes Smart City / Tây Mỗ', shortName: 'Vinhomes Smart City', category: 'building', district: 'Nam Từ Liêm', lat: 21.0063, lng: 105.7438 },
+  { id: 'kdt-ciputra', name: 'KĐT Ciputra / Ngoại Giao Đoàn', shortName: 'KĐT Ciputra / Ngoại Giao Đoàn', category: 'hub', district: 'Tây Hồ', lat: 21.0736, lng: 105.7989 },
+  { id: 'kdt-linh-dam', name: 'KĐT Bán đảo Linh Đàm', shortName: 'KĐT Linh Đàm', category: 'hub', district: 'Hoàng Mai', lat: 20.9665, lng: 105.8295 },
+  { id: 'ho-tay', name: 'Hồ Tây / Phủ Tây Hồ', shortName: 'Hồ Tây', category: 'hub', district: 'Tây Hồ', lat: 21.0566, lng: 105.8235 },
 ];
 
 /**
@@ -425,6 +441,35 @@ const NORMALIZED_STREETS = RAW_STREETS.map((s) => ({
   normDistricts: (s.districts || []).map(normalizeVi),
 })).sort((a, b) => b.norm.length - a.norm.length);
 
+// Build token inverted index so findMatchingStreet inspects ~5-15 candidates instead of all 220+ streets
+const STREET_TOKEN_INDEX = new Map();
+for (const st of NORMALIZED_STREETS) {
+  const tokens = st.norm.split(' ');
+  for (const tok of tokens) {
+    if (!tok) continue;
+    let bucket = STREET_TOKEN_INDEX.get(tok);
+    if (!bucket) {
+      bucket = [];
+      STREET_TOKEN_INDEX.set(tok, bucket);
+    }
+    bucket.push(st);
+  }
+}
+
+const NORMALIZED_LANDMARKS = HANOI_LANDMARKS.map((lm) => ({
+  ...lm,
+  normSearch: normalizeVi(`${lm.name} ${lm.shortName} ${lm.district}`),
+}));
+
+const NORMALIZED_DISTRICTS = Object.entries(DISTRICT_CENTROIDS)
+  .filter(([d]) => d !== 'Chưa xác định')
+  .map(([name, coords]) => ({
+    name,
+    norm: normalizeVi(name),
+    lat: coords[0],
+    lng: coords[1],
+  }));
+
 export function haversineKm(lat1, lng1, lat2, lng2) {
   const toRad = (deg) => (deg * Math.PI) / 180;
   const R = 6371;
@@ -467,13 +512,25 @@ export function buildBuildingKey(room) {
 }
 
 function findMatchingStreet(searchText, district) {
-  const normText = ` ${normalizeVi(searchText)} `;
-  if (normText.trim().length < 2) return null;
+  const norm = normalizeVi(searchText);
+  if (norm.length < 2) return null;
+  const normText = ` ${norm} `;
   const normDistrict = normalizeVi(district);
+
+  // Collect candidate streets via token index (exact candidate superset)
+  const candidateSet = new Set();
+  for (const tok of norm.split(' ')) {
+    const bucket = STREET_TOKEN_INDEX.get(tok);
+    if (!bucket) continue;
+    for (const st of bucket) candidateSet.add(st);
+  }
+  if (candidateSet.size === 0) return null;
+
+  const candidates = Array.from(candidateSet).sort((a, b) => b.norm.length - a.norm.length);
 
   // Pass 1: Match longest street whose district matches
   if (normDistrict) {
-    for (const st of NORMALIZED_STREETS) {
+    for (const st of candidates) {
       if (st.normDistricts.includes(normDistrict) && normText.includes(` ${st.norm} `)) {
         return st;
       }
@@ -481,13 +538,111 @@ function findMatchingStreet(searchText, district) {
   }
 
   // Pass 2: Fallback match any street across Hanoi
-  for (const st of NORMALIZED_STREETS) {
+  for (const st of candidates) {
     if (normText.includes(` ${st.norm} `)) {
       return st;
     }
   }
 
   return null;
+}
+
+export function formatDistanceLabel(km) {
+  const num = Number(km);
+  if (!Number.isFinite(num)) return '';
+  if (num < 1) return `${Math.max(10, Math.round(num * 1000))} m`;
+  return `${num.toFixed(1)} km`;
+}
+
+export function parseCoordinateOrGoogleMapsInput(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+
+  const inHanoi = (lat, lng) =>
+    Number.isFinite(lat) && Number.isFinite(lng) && lat >= 20.5 && lat <= 21.5 && lng >= 105.2 && lng <= 106.2;
+
+  // Match @lat,lng or !3dlat!4dlng or q=lat,lng or plain "lat, lng"
+  const patterns = [
+    /@(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/,
+    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,
+    /[?&](?:q|query|ll)=(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/,
+    /^(-?\d{2}\.\d+)\s*[,\s]\s*(-?\d{3}\.\d+)$/,
+  ];
+
+  for (const re of patterns) {
+    const m = raw.match(re);
+    if (m) {
+      const lat = Number(m[1]);
+      const lng = Number(m[2]);
+      if (inHanoi(lat, lng)) {
+        return {
+          id: `coord-${lat.toFixed(5)}-${lng.toFixed(5)}`,
+          name: `Vị trí đã dán (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
+          subtitle: 'Tọa độ trực tiếp tại Hà Nội',
+          category: 'place',
+          lat: Number(lat.toFixed(6)),
+          lng: Number(lng.toFixed(6)),
+          source: 'coords',
+        };
+      }
+    }
+  }
+  return null;
+}
+
+export function searchLocalHanoiPlaces(query, limit = 6) {
+  const norm = normalizeVi(query);
+  if (norm.length < 2) return [];
+  const tokens = norm.split(' ').filter(Boolean);
+  const matches = [];
+
+  for (const lm of NORMALIZED_LANDMARKS) {
+    if (lm.normSearch.includes(norm) || tokens.every((t) => lm.normSearch.includes(t))) {
+      matches.push({
+        id: `lm-${lm.id}`,
+        name: lm.shortName,
+        subtitle: `${lm.name} • ${lm.district}`,
+        category: lm.category === 'university' ? 'university' : lm.category === 'shop' ? 'shop' : 'building',
+        lat: lm.lat,
+        lng: lm.lng,
+        source: 'local',
+        score: lm.normSearch.startsWith(norm) ? 3 : 2,
+      });
+    }
+  }
+
+  for (const st of NORMALIZED_STREETS) {
+    if (st.norm.includes(norm) || tokens.every((t) => st.norm.includes(t))) {
+      matches.push({
+        id: `st-${st.norm}-${st.normDistricts[0] || ''}`,
+        name: `Đường / Phố ${st.name}`,
+        subtitle: `${(st.districts || []).join(', ')} • Hà Nội`,
+        category: 'street',
+        lat: st.lat,
+        lng: st.lng,
+        source: 'local',
+        score: st.norm === norm ? 3 : st.norm.startsWith(norm) ? 2 : 1,
+      });
+    }
+  }
+
+  for (const d of NORMALIZED_DISTRICTS) {
+    if (d.norm.includes(norm)) {
+      matches.push({
+        id: `dist-${d.norm}`,
+        name: `Quận / Huyện ${d.name}`,
+        subtitle: 'Trung tâm khu vực Hà Nội',
+        category: 'place',
+        lat: d.lat,
+        lng: d.lng,
+        source: 'local',
+        score: d.norm === norm ? 3 : 1,
+      });
+    }
+  }
+
+  matches.sort((a, b) => b.score - a.score);
+  return matches.slice(0, limit);
 }
 
 export function resolveRoomCoordinates(room) {
@@ -574,47 +729,41 @@ export function groupRoomsIntoBuildings(rooms = []) {
         minPrice: 0,
         maxPrice: 0,
         bestStatus: room?.status || 'trong',
+        _searchTokens: new Set([rawAddr, rawStreet, room?.district || '']),
       };
       map.set(key, group);
     }
 
     const price = Number(room?.price) || 0;
-    const nextRooms = [...group.rooms, room];
     const isAvail = room?.status === 'trong' || room?.status === 'sap_trong';
-    const nextMinPrice =
-      price > 0 ? (group.minPrice > 0 ? Math.min(group.minPrice, price) : price) : group.minPrice;
-    const nextMaxPrice = price > 0 ? Math.max(group.maxPrice, price) : group.maxPrice;
+    group.rooms.push(room);
+    group.roomCount += 1;
+    if (isAvail) group.availableCount += 1;
+    if (price > 0) {
+      group.minPrice = group.minPrice > 0 ? Math.min(group.minPrice, price) : price;
+      group.maxPrice = Math.max(group.maxPrice, price);
+    }
     const curPrio = STATUS_PRIORITY[group.bestStatus] ?? 9;
     const nextPrio = STATUS_PRIORITY[room?.status] ?? 9;
+    if (nextPrio < curPrio) group.bestStatus = room.status;
+    if (room?.code) group._searchTokens.add(room.code);
+    if (room?.landlord_name) group._searchTokens.add(room.landlord_name);
 
     // Prefer exact coordinate if any room in the building already has one pinned
-    let nextLat = group.lat;
-    let nextLng = group.lng;
-    let nextPrecision = group.precision;
     if (group.precision !== 'exact' && room?.lat != null && room?.lng != null) {
       const resolved = resolveRoomCoordinates(room);
       if (resolved.precision === 'exact') {
-        nextLat = resolved.lat;
-        nextLng = resolved.lng;
-        nextPrecision = 'exact';
+        group.lat = resolved.lat;
+        group.lng = resolved.lng;
+        group.precision = 'exact';
       }
     }
-
-    map.set(key, {
-      ...group,
-      lat: nextLat,
-      lng: nextLng,
-      precision: nextPrecision,
-      rooms: nextRooms,
-      roomCount: group.roomCount + 1,
-      availableCount: group.availableCount + (isAvail ? 1 : 0),
-      minPrice: nextMinPrice,
-      maxPrice: nextMaxPrice,
-      bestStatus: nextPrio < curPrio ? room.status : group.bestStatus,
-    });
   }
 
-  return Array.from(map.values());
+  return Array.from(map.values(), ({ _searchTokens, ...rest }) => ({
+    ...rest,
+    searchText: normalizeVi(Array.from(_searchTokens).filter(Boolean).join(' ')),
+  }));
 }
 
 export function formatShortPrice(price) {

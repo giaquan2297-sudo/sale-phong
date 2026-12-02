@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   HANOI_LANDMARKS,
   buildGoogleMapsUrl,
+  formatDistanceLabel,
   formatShortPrice,
   groupRoomsIntoBuildings,
   haversineKm,
   normalizeVi,
+  parseCoordinateOrGoogleMapsInput,
   resolveRoomCoordinates,
+  searchLocalHanoiPlaces,
 } from '../../web/src/utils/hanoiGeo.js';
 
 test('normalizeVi strips Vietnamese diacritics including đ/Đ', () => {
@@ -122,4 +125,30 @@ test('buildGoogleMapsUrl and formatShortPrice format cleanly', () => {
   });
   assert.ok(streetUrl.startsWith('https://www.google.com/maps/search/?api=1&query='));
   assert.ok(streetUrl.includes('Thanh%20Tr%C3%AC'));
+});
+
+test('parseCoordinateOrGoogleMapsInput parses raw coords and Google Maps URLs inside Hanoi', () => {
+  const plain = parseCoordinateOrGoogleMapsInput('21.0365, 105.7834');
+  assert.ok(plain);
+  assert.equal(plain.lat, 21.0365);
+  assert.equal(plain.lng, 105.7834);
+
+  const gmapAt = parseCoordinateOrGoogleMapsInput('https://www.google.com/maps/place/Keangnam/@21.0169,105.7839,17z');
+  assert.ok(gmapAt);
+  assert.equal(gmapAt.lat, 21.0169);
+  assert.equal(gmapAt.lng, 105.7839);
+
+  const outOfHanoi = parseCoordinateOrGoogleMapsInput('10.7769, 106.7009');
+  assert.equal(outOfHanoi, null);
+});
+
+test('searchLocalHanoiPlaces and formatDistanceLabel work accurately', () => {
+  const hits = searchLocalHanoiPlaces('Bach Khoa');
+  assert.ok(hits.some((h) => h.name.includes('Bách Khoa')));
+
+  const streetHits = searchLocalHanoiPlaces('Xuan Thuy');
+  assert.ok(streetHits.some((h) => h.category === 'street' && h.name.includes('Xuân Thủy')));
+
+  assert.equal(formatDistanceLabel(0.35), '350 m');
+  assert.equal(formatDistanceLabel(2.34), '2.3 km');
 });
