@@ -167,8 +167,18 @@ async function verifyPassword(password, storedHash) {
 // Database schema auto-initializer
 let schemaInitialized = false;
 
+const SCHEMA_VERSION = 12;
+
 async function ensureSchema(db) {
   if (schemaInitialized) return;
+
+  try {
+    const verRow = await db.prepare("SELECT value FROM settings WHERE key = 'schema_version'").first();
+    if (verRow && Number(verRow.value) >= SCHEMA_VERSION) {
+      schemaInitialized = true;
+      return;
+    }
+  } catch {}
 
   // Run migrations for existing databases
   try {
@@ -339,6 +349,9 @@ async function ensureSchema(db) {
 
   const tableCheck = await db.prepare("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='users'").first();
   if (tableCheck && tableCheck.count > 0) {
+    try {
+      await db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', ?)").bind(String(SCHEMA_VERSION)).run();
+    } catch {}
     schemaInitialized = true;
     return;
   }
@@ -622,6 +635,10 @@ async function ensureSchema(db) {
       await db.batch(sheetStmts);
     }
   }
+
+  try {
+    await db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', ?)").bind(String(SCHEMA_VERSION)).run();
+  } catch {}
 
   schemaInitialized = true;
 }
@@ -2106,6 +2123,34 @@ export async function onRequest(context) {
     });
   }
 
+  // Parse path segments: url.pathname = /api/rooms/12 -> segments = ['rooms', '12']
+  const pathParts = (params.path || []).filter(Boolean);
+  const resource = pathParts[0] || '';
+  const idOrSub = pathParts[1] || '';
+  const action = pathParts[2] || '';
+
+  // Fast zero-DB routes BEFORE ensureSchema to avoid wasted D1 row reads
+  if (resource === 'health') {
+    return jsonResponse({ ok: true, time: new Date().toISOString(), engine: 'Cloudflare D1 Native' });
+  }
+  if (resource === 'network-info') {
+    return jsonResponse({
+      port: 443,
+      primaryIp: url.hostname,
+      allIps: [{ name: 'Cloudflare Edge', ip: url.hostname, isPrimary: true }],
+    });
+  }
+  if (resource === 'events') {
+    return new Response('retry: 60000\nevent: connected\ndata: {"ok":true}\n\n', {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'Access-Control-Allow-Origin': '*',
+      },
+    });
+  }
+
   // 2. Ensure D1 Database is available
   const db = env.DB;
   if (!db) {
@@ -2118,26 +2163,38 @@ export async function onRequest(context) {
     return errorResponse(`Lỗi khởi tạo cơ sở dữ liệu: ${err.message}`, 500);
   }
 
-  // Parse path segments: url.pathname = /api/rooms/12 -> segments = ['rooms', '12']
-  const pathParts = (params.path || []).filter(Boolean);
-  const resource = pathParts[0] || '';
-  const idOrSub = pathParts[1] || '';
-  const action = pathParts[2] || '';
+  const withEdgeCache = async (ttlSeconds, producer) => {
+    const cache = typeof caches !== 'undefined' ? caches.default : null;
+    const bypass = url.searchParams.has('nocache');
+    const cacheReq = new Request(url.toString(), { method: 'GET' });
+    if (cache && !bypass) {
+      try {
+        const hit = await cache.match(cacheReq);
+        if (hit) return hit;
+      } catch {}
+    }
+
+    const payload = await producer();
+    const resp = new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': `public, max-age=${Math.min(30, ttlSeconds)}, s-maxage=${ttlSeconds}`,
+        'Access-Control-Allow-Origin': '*',
+      },
+    });
+
+    if (cache && !bypass) {
+      try {
+        const execCtx = typeof context.waitUntil === 'function' ? context.waitUntil.bind(context) : null;
+        if (execCtx) execCtx(cache.put(cacheReq, resp.clone()));
+        else await cache.put(cacheReq, resp.clone());
+      } catch {}
+    }
+    return resp;
+  };
 
   try {
-    // HEALTH
-    if (resource === 'health') {
-      return jsonResponse({ ok: true, time: new Date().toISOString(), engine: 'Cloudflare D1 Native' });
-    }
-
-    // NETWORK INFO
-    if (resource === 'network-info') {
-      return jsonResponse({
-        port: 443,
-        primaryIp: url.hostname,
-        allIps: [{ name: 'Cloudflare Edge', ip: url.hostname, isPrimary: true }],
-      });
-    }
 
     // AUTH
     if (resource === 'auth') {
@@ -2284,57 +2341,65 @@ export async function onRequest(context) {
       };
 
       if (idOrSub === 'stats' && request.method === 'GET') {
-        const statusRes = await db.prepare('SELECT status, count(*) as c FROM rooms GROUP BY status').all();
-        const counts = { total: 0, trong: 0, sap_trong: 0, da_coc: 0, da_thue: 0 };
-        for (const r of statusRes.results || []) {
-          const cnt = Number(r.c) || 0;
-          counts.total += cnt;
-          if (counts[r.status] !== undefined) counts[r.status] += cnt;
-        }
-        const distRes = await db
-          .prepare(`
-            SELECT
-              district,
-              count(*) as total,
-              SUM(CASE WHEN status IN ('trong', 'sap_trong') THEN 1 ELSE 0 END) as available
-            FROM rooms
-            GROUP BY district
-            ORDER BY available DESC, total DESC
-          `)
-          .all();
-        return jsonResponse({
-          ...counts,
-          by_district: distRes.results || [],
+        return withEdgeCache(60, async () => {
+          const statusRes = await db.prepare('SELECT status, count(*) as c FROM rooms GROUP BY status').all();
+          const counts = { total: 0, trong: 0, sap_trong: 0, da_coc: 0, da_thue: 0 };
+          for (const r of statusRes.results || []) {
+            const cnt = Number(r.c) || 0;
+            counts.total += cnt;
+            if (counts[r.status] !== undefined) counts[r.status] += cnt;
+          }
+          const distRes = await db
+            .prepare(`
+              SELECT
+                district,
+                count(*) as total,
+                SUM(CASE WHEN status IN ('trong', 'sap_trong') THEN 1 ELSE 0 END) as available
+              FROM rooms
+              GROUP BY district
+              ORDER BY available DESC, total DESC
+            `)
+            .all();
+          return {
+            ...counts,
+            by_district: distRes.results || [],
+          };
         });
       }
 
       if (idOrSub === 'map' && request.method === 'GET') {
-        const params = url.searchParams;
-        const limit = Math.min(15000, Math.max(1, Number(params.get('limit')) || 8000));
-        const { whereSql, bindings } = buildRoomsFilterQuery(params, { includeDescriptionInSearch: false });
+        return withEdgeCache(60, async () => {
+          const params = url.searchParams;
+          const limit = Math.min(15000, Math.max(1, Number(params.get('limit')) || 8000));
+          const { whereSql, bindings } = buildRoomsFilterQuery(params, { includeDescriptionInSearch: false });
 
-        const countRow = await db
-          .prepare(`SELECT count(*) as total FROM rooms r LEFT JOIN landlords l ON r.landlord_id = l.id${whereSql}`)
-          .bind(...bindings)
-          .first();
-        const total = Number(countRow?.total) || 0;
-
-        const mapSql = `
-          SELECT r.id, r.code, r.address, r.street, r.district, r.price, r.area_m2,
-                 r.room_type, r.status, r.available_from, r.lat, r.lng,
-                 r.sheet_url, r.drive_url, l.name as landlord_name
-          FROM rooms r
-          LEFT JOIN landlords l ON r.landlord_id = l.id
-          ${whereSql}
-          ORDER BY CASE r.status WHEN 'trong' THEN 0 WHEN 'sap_trong' THEN 1 WHEN 'da_coc' THEN 2 ELSE 3 END, r.price ASC, r.id DESC
-          LIMIT ?
-        `;
-        const rowsRes = await db.prepare(mapSql).bind(...bindings, limit).all();
-        const items = rowsRes.results || [];
-        return jsonResponse({
-          items,
-          total,
-          truncated: total > items.length,
+          const mapSql = `
+            SELECT r.id, r.code, r.address, r.street, r.district, r.price, r.area_m2,
+                   r.room_type, r.status, r.available_from, r.lat, r.lng,
+                   r.sheet_url, r.drive_url, l.name as landlord_name
+            FROM rooms r
+            LEFT JOIN landlords l ON r.landlord_id = l.id
+            ${whereSql}
+            ORDER BY CASE r.status WHEN 'trong' THEN 0 WHEN 'sap_trong' THEN 1 WHEN 'da_coc' THEN 2 ELSE 3 END, r.price ASC, r.id DESC
+            LIMIT ?
+          `;
+          const rowsRes = await db.prepare(mapSql).bind(...bindings, limit).all();
+          const items = rowsRes.results || [];
+          let total = items.length;
+          let truncated = false;
+          if (items.length === limit) {
+            const countRow = await db
+              .prepare(`SELECT count(*) as total FROM rooms r LEFT JOIN landlords l ON r.landlord_id = l.id${whereSql}`)
+              .bind(...bindings)
+              .first();
+            total = Number(countRow?.total) || items.length;
+            truncated = total > items.length;
+          }
+          return {
+            items,
+            total,
+            truncated,
+          };
         });
       }
 
