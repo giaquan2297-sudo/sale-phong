@@ -3935,26 +3935,87 @@ export async function onRequest(context) {
 
       if (idOrSub === 'carts' && action) {
         const slug = action;
-        const cart = await db.prepare('SELECT * FROM shared_carts WHERE slug = ?').bind(slug).first();
+        const cart = await db.prepare('SELECT id, slug, title, note, room_ids, created_at, expires_at FROM shared_carts WHERE slug = ?').bind(slug).first();
         if (!cart) return errorResponse('Giỏ hàng không tồn tại hoặc đã hết hạn', 404);
 
         let roomIds = [];
         try {
-          roomIds = JSON.parse(cart.room_ids || '[]');
+          roomIds = JSON.parse(cart.room_ids || '[]')
+            .map((v) => Number(v))
+            .filter((n) => Number.isInteger(n) && n > 0)
+            .slice(0, 60);
         } catch {}
 
         let rooms = [];
         if (roomIds.length > 0) {
           const placeholders = roomIds.map(() => '?').join(',');
-          const rRes = await db.prepare(`SELECT * FROM rooms WHERE id IN (${placeholders})`).bind(...roomIds).all();
+          const rRes = await db.prepare(`
+            SELECT id, code, street, district, price, deposit, area_m2, room_type,
+                   amenities, electric_price, water_price, status, available_from,
+                   description, updated_at, drive_url
+            FROM rooms
+            WHERE id IN (${placeholders})
+          `).bind(...roomIds).all();
           rooms = rRes.results || [];
+
+          const imagesByRoom = {};
+          const phIds = rooms.map((r) => r.id).filter(Boolean);
+          for (let i = 0; i < phIds.length; i += 80) {
+            const chunk = phIds.slice(i, i + 80);
+            const ph = chunk.map(() => '?').join(',');
+            const imgRes = await db
+              .prepare(`SELECT id, room_id, filename, remote_url, is_cover, sort_order FROM images WHERE room_id IN (${ph}) ORDER BY is_cover DESC, sort_order ASC, id ASC`)
+              .bind(...chunk)
+              .all();
+            for (const img of imgRes.results || []) {
+              if (!imagesByRoom[img.room_id]) imagesByRoom[img.room_id] = [];
+              imagesByRoom[img.room_id].push({
+                ...img,
+                url: img.remote_url || (img.filename ? `/images/${img.room_id}/${img.filename}` : ''),
+              });
+            }
+          }
+
           for (const r of rooms) {
-            const imgs = await db.prepare('SELECT * FROM images WHERE room_id = ? ORDER BY is_cover DESC').bind(r.id).all();
-            r.images = (imgs.results || []).map((i) => ({ ...i, url: i.remote_url || `/images/${r.id}/${i.filename}` }));
-            r.cover_image = r.images[0]?.url || '';
+            let imgs = imagesByRoom[r.id] || [];
+            if (imgs.length === 0 && r.drive_url) {
+              try {
+                const drivePhotos = await resolveDriveFolderImages(r.drive_url);
+                if (drivePhotos.length > 0) {
+                  const topPhotos = drivePhotos.slice(0, 8);
+                  await db.batch(
+                    topPhotos.map((p, pIdx) =>
+                      db
+                        .prepare('INSERT INTO images (room_id, remote_url, is_cover, sort_order) VALUES (?, ?, ?, ?)')
+                        .bind(r.id, p.url, pIdx === 0 ? 1 : 0, pIdx)
+                    )
+                  );
+                  const reloaded = await db
+                    .prepare('SELECT id, room_id, filename, remote_url, is_cover, sort_order FROM images WHERE room_id = ? ORDER BY is_cover DESC, sort_order ASC, id ASC')
+                    .bind(r.id)
+                    .all();
+                  imgs = (reloaded.results || []).map((img) => ({
+                    ...img,
+                    url: img.remote_url || (img.filename ? `/images/${r.id}/${img.filename}` : ''),
+                  }));
+                }
+              } catch {}
+            }
+            r.images = imgs;
+            r.cover_image = imgs[0]?.url || '';
+            delete r.drive_url;
           }
         }
-        return jsonResponse({ cart, rooms });
+
+        return jsonResponse({
+          id: cart.id,
+          slug: cart.slug,
+          title: cart.title,
+          note: cart.note,
+          created_at: cart.created_at,
+          expires_at: cart.expires_at,
+          rooms,
+        });
       }
 
       if (idOrSub === 'leads' && request.method === 'POST') {
