@@ -112,7 +112,27 @@ export default function ZaloSendModal({ rooms, onClose }) {
     if (targets.length === 0) return undefined;
 
     setIsHydratingPhotos(true);
-    Promise.allSettled(targets.map((r) => api.getRoom(r.id)))
+    Promise.allSettled(
+      targets.map(async (r) => {
+        if (Number(r.id) > 0) {
+          try {
+            const full = await api.getRoom(r.id);
+            if (full?.id && (full.images?.length || !r.drive_url)) {
+              return full;
+            }
+          } catch {
+            // Fall through to zero-DB Drive photo lookup
+          }
+        }
+        if (r.drive_url) {
+          const driveRes = await api.getDrivePhotos(r.drive_url);
+          if (Array.isArray(driveRes?.images) && driveRes.images.length > 0) {
+            return { ...r, images: driveRes.images };
+          }
+        }
+        return r;
+      })
+    )
       .then((results) => {
         if (cancelled) return;
         const updatedMap = new Map();
@@ -1093,6 +1113,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
                                 alt={`Ảnh ${idx + 1} phòng ${room.code || room.id}`}
                                 loading="lazy"
                                 decoding="async"
+                                referrerPolicy="no-referrer"
                                 className="w-full h-full object-cover"
                               />
                               <button

@@ -262,7 +262,30 @@ export default function MapPage() {
         throw new Error('Không tải được dữ liệu bản đồ');
       }
       const snap = await snapResp.json();
-      return { ...snap, isFallbackSnapshot: true };
+      const photosDict = snap?.photos || {};
+      const expandedItems = (snap?.items || []).map((item) => {
+        if (!item.dk) return item;
+        const driveUrl =
+          item.dt === 'f'
+            ? `https://drive.google.com/file/d/${item.dk}/view`
+            : `https://drive.google.com/drive/folders/${item.dk}`;
+        const fids = Array.isArray(photosDict[item.dk]) ? photosDict[item.dk] : [];
+        const imgs = fids.map((fid, idx) => ({
+          id: `${item.id}-d-${idx}`,
+          room_id: item.id,
+          drive_file_id: fid,
+          url: `https://lh3.googleusercontent.com/d/${fid}=w1000`,
+          is_cover: idx === 0 ? 1 : 0,
+          sort_order: idx,
+        }));
+        return {
+          ...item,
+          drive_url: driveUrl,
+          images: imgs,
+          cover_url: imgs[0]?.url || '',
+        };
+      });
+      return { ...snap, items: expandedItems, isFallbackSnapshot: true };
     },
     staleTime: 5 * 60 * 1000,
     gcTime: 15 * 60 * 1000,
@@ -1644,6 +1667,7 @@ export default function MapPage() {
                               src={room.cover_url}
                               alt=""
                               loading="lazy"
+                              referrerPolicy="no-referrer"
                               className="w-16 h-16 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-100"
                             />
                           )}

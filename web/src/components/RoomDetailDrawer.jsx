@@ -42,12 +42,33 @@ export default function RoomDetailDrawer({
   const [driveInput, setDriveInput] = useState('');
   const [isAttachingDrive, setIsAttachingDrive] = useState(false);
   const [showDriveForm, setShowDriveForm] = useState(false);
+  const [fallbackDriveImages, setFallbackDriveImages] = useState([]);
 
   useEscapeKey(onClose, Boolean(room));
 
   useEffect(() => {
     setActiveImageIndex(0);
+    setFallbackDriveImages([]);
   }, [room?.id]);
+
+  // Fallback load photos via zero-DB /api/drive-photos when room has drive_url but no cached images
+  useEffect(() => {
+    let cancelled = false;
+    if (!room || (room.images && room.images.length > 0) || !room.drive_url) {
+      return undefined;
+    }
+    api
+      .getDrivePhotos(room.drive_url)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.images) && res.images.length > 0) {
+          setFallbackDriveImages(res.images);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [room?.id, room?.drive_url, room?.images?.length]);
 
   if (!room) return null;
 
@@ -68,7 +89,7 @@ export default function RoomDetailDrawer({
     }
   };
 
-  const images = room.images || [];
+  const images = room.images && room.images.length > 0 ? room.images : fallbackDriveImages;
   const safeIndex = activeImageIndex < images.length ? activeImageIndex : 0;
   const activeImage = images[safeIndex] || null;
   const statusInfo = STATUS_MAP[room.status] || ROOM_STATUSES[0];
@@ -179,6 +200,7 @@ export default function RoomDetailDrawer({
                   alt={`Ảnh phòng ${room.code || `#${room.id}`}`}
                   loading="lazy"
                   decoding="async"
+                  referrerPolicy="no-referrer"
                   className="w-full h-full object-contain bg-slate-900/5"
                 />
                 {images.length > 1 && (
@@ -242,6 +264,7 @@ export default function RoomDetailDrawer({
                         alt=""
                         loading="lazy"
                         decoding="async"
+                        referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
                     </button>
@@ -501,7 +524,7 @@ export default function RoomDetailDrawer({
             )}
             <button
               type="button"
-              onClick={() => onSendZalo([room])}
+              onClick={() => onSendZalo([{ ...room, images }])}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0D6E6E] hover:bg-[#0A5858] text-white text-xs font-medium"
             >
               <Send className="w-3.5 h-3.5" />

@@ -83,7 +83,16 @@ export function getImageFetchUrl(image) {
   if (image.filename) {
     return image.url || `/images/${image.room_id}/${image.filename}`;
   }
-  if (image.id) {
+  const explicitDriveId =
+    image.drive_file_id && /^[a-zA-Z0-9_-]{15,80}$/.test(String(image.drive_file_id))
+      ? String(image.drive_file_id)
+      : '';
+  const urlMatch = String(image.url || '').match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]{15,80})/);
+  const driveId = explicitDriveId || (urlMatch ? urlMatch[1] : '');
+  if (driveId) {
+    return `/api/drive-image?id=${encodeURIComponent(driveId)}`;
+  }
+  if (image.id && Number(image.id) > 0) {
     return `/api/images/${image.id}/proxy`;
   }
   return image.url || '';

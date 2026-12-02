@@ -37,6 +37,7 @@ export const api = {
   // Health & Geocode
   health: () => request('/api/health'),
   geocodePlaces: (q) => request(`/api/geocode?q=${encodeURIComponent(q)}`),
+  getDrivePhotos: (url) => request(`/api/drive-photos?url=${encodeURIComponent(url)}`),
 
   // Rooms
   getRooms: (filters = {}) => {

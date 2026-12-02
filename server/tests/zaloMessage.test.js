@@ -63,9 +63,21 @@ test('buildZaloRichHtml safely escapes HTML and renders absolute image URLs', ()
   assert.ok(html.includes('src="https://sale-tro-hanoi.pages.dev/api/images/55/proxy"'));
 });
 
-test('getImageFetchUrl routes remote images via proxy and local images via url', () => {
+test('getImageFetchUrl routes Drive images via /api/drive-image, remote DB images via /api/images/proxy, and local images via url', () => {
   assert.equal(
-    getImageFetchUrl({ id: 21345, filename: '', url: 'https://lh3.googleusercontent.com/d/xyz' }),
+    getImageFetchUrl({
+      id: '-700150-d-0',
+      drive_file_id: '1zYnDbQwXFoWQjXD_gfTeFYizDdQr_jQO',
+      url: 'https://lh3.googleusercontent.com/d/1zYnDbQwXFoWQjXD_gfTeFYizDdQr_jQO=w1000',
+    }),
+    '/api/drive-image?id=1zYnDbQwXFoWQjXD_gfTeFYizDdQr_jQO'
+  );
+  assert.equal(
+    getImageFetchUrl({ id: 21345, filename: '', url: 'https://lh3.googleusercontent.com/d/1zYnDbQwXFoWQjXD_gfTeFYizDdQr_jQO=w1000' }),
+    '/api/drive-image?id=1zYnDbQwXFoWQjXD_gfTeFYizDdQr_jQO'
+  );
+  assert.equal(
+    getImageFetchUrl({ id: 21345, filename: '', url: 'https://example.com/other.jpg' }),
     '/api/images/21345/proxy'
   );
   assert.equal(

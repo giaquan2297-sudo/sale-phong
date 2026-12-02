@@ -2314,6 +2314,56 @@ export async function onRequest(context) {
     });
   }
 
+  if (resource === 'drive-image' && request.method === 'GET') {
+    const fileId = String(url.searchParams.get('id') || '').trim();
+    if (!/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
+      return errorResponse('Mã ảnh Drive không hợp lệ', 400);
+    }
+    const targetUrl = `https://lh3.googleusercontent.com/d/${fileId}=w1000`;
+    const upstream = await fetch(targetUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 SaleTroImageProxy/1.0' },
+    });
+    if (!upstream.ok) {
+      return errorResponse('Không tải được ảnh từ Google Drive', upstream.status);
+    }
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        'Content-Type': upstream.headers.get('content-type') || 'image/jpeg',
+        'Cache-Control': 'public, max-age=604800',
+        'Access-Control-Allow-Origin': '*',
+      },
+    });
+  }
+
+  if (resource === 'drive-photos' && request.method === 'GET') {
+    const driveUrl = String(url.searchParams.get('url') || url.searchParams.get('drive_url') || '').trim();
+    const folderId = extractDriveFolderId(driveUrl);
+    const singleFileId = extractDriveFileId(driveUrl);
+    if (!folderId && !singleFileId) {
+      return errorResponse('Link Google Drive không hợp lệ', 400);
+    }
+    return withEdgeCache(86400, async () => {
+      const photos = await resolveDriveFolderImages(driveUrl).catch(() => []);
+      const images = (photos || []).slice(0, 8).map((p, idx) => {
+        const fid =
+          p.id ||
+          p.fileId ||
+          extractDriveFileId(p.url) ||
+          (String(p.url || '').match(/\/d\/([a-zA-Z0-9_-]{15,80})/)?.[1] || '');
+        const imgUrl = fid ? `https://lh3.googleusercontent.com/d/${fid}=w1000` : p.url;
+        return {
+          id: `drv-${fid || idx}`,
+          drive_file_id: fid,
+          url: imgUrl,
+          is_cover: idx === 0 ? 1 : 0,
+          sort_order: idx,
+        };
+      });
+      return { images };
+    });
+  }
+
   // 2. Ensure D1 Database is available
   const db = env.DB;
   if (!db) {
