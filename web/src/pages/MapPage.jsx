@@ -1019,7 +1019,7 @@ export default function MapPage() {
                 </h2>
                 {isFallbackSnapshot && (
                   <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
-                    Bản đồng bộ Sheet (6.089 phòng)
+                    Bản đồng bộ Sheet ({rawRooms.length.toLocaleString('vi-VN')} phòng)
                   </span>
                 )}
               </div>

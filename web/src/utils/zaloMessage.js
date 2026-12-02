@@ -226,31 +226,381 @@ export async function copySingleImageToClipboard(image, preloadedPngPromise = nu
 export const copyImageToClipboard = copySingleImageToClipboard;
 
 /**
- * Copy Zalo text (+ HTML with individual <img> tags, never image/png) so Zalo PC pastes clean text.
+ * Copy clean plain-text Zalo message to system clipboard, with textarea fallback.
  */
-export async function copyZaloTextToClipboard(messageText, images = [], origin = '') {
+export async function copyZaloTextToClipboard(messageText) {
   const text = String(messageText || '');
-  if (!navigator.clipboard) {
-    throw new Error('Trình duyệt không hỗ trợ ghi vào clipboard');
-  }
-
-  if (typeof ClipboardItem !== 'undefined' && images?.length > 0) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
-      const html = buildZaloRichHtml(text, images, origin);
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          'text/plain': new Blob([text], { type: 'text/plain' }),
-          'text/html': new Blob([html], { type: 'text/html' }),
-        }),
-      ]);
-      return { withRichHtml: true };
+      await navigator.clipboard.writeText(text);
+      return { copied: true, method: 'clipboard' };
     } catch {
-      // Fall back to plain text below
+      // Fall through to execCommand fallback
     }
   }
 
-  await navigator.clipboard.writeText(text);
-  return { withRichHtml: false };
+  if (typeof document !== 'undefined') {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    try {
+      const ok = document.execCommand('copy');
+      if (ok) return { copied: true, method: 'execCommand' };
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  }
+
+  throw new Error('Trình duyệt không hỗ trợ ghi chữ vào clipboard');
+}
+
+const PHOTO_GRID_WIDTH = 1440;
+const PHOTO_GRID_PAD = 12;
+const PHOTO_GRID_GAP = 10;
+const PHOTO_GRID_MAX_TILES = 9;
+
+function makeRowRects(cols, y, h) {
+  const totalGaps = Math.max(0, cols - 1) * PHOTO_GRID_GAP;
+  const usableW = PHOTO_GRID_WIDTH - PHOTO_GRID_PAD * 2 - totalGaps;
+  if (cols === 2) {
+    const w = Math.floor(usableW / 2); // 703
+    return [
+      { x: PHOTO_GRID_PAD, y, w, h },
+      { x: PHOTO_GRID_PAD + w + PHOTO_GRID_GAP, y, w: usableW - w, h },
+    ];
+  }
+  if (cols === 3) {
+    const base = Math.floor(usableW / 3); // 465
+    const extra = usableW - base * 3; // 1
+    const w0 = base;
+    const w1 = base + extra;
+    const w2 = base;
+    return [
+      { x: PHOTO_GRID_PAD, y, w: w0, h },
+      { x: PHOTO_GRID_PAD + w0 + PHOTO_GRID_GAP, y, w: w1, h },
+      { x: PHOTO_GRID_PAD + w0 + PHOTO_GRID_GAP + w1 + PHOTO_GRID_GAP, y, w: w2, h },
+    ];
+  }
+  return [{ x: PHOTO_GRID_PAD, y, w: PHOTO_GRID_WIDTH - PHOTO_GRID_PAD * 2, h }];
+}
+
+/**
+ * Compute photo-only grid tile geometry on a 1440px canvas (zero empty slots, up to 9 tiles).
+ * Count 1 returns empty rects so the caller emits the full-res uncropped single photo.
+ */
+export function computePhotoGridLayout(count, totalCount = count) {
+  const safeTotal = Math.max(0, Number(totalCount) || 0);
+  const renderedCount = Math.min(PHOTO_GRID_MAX_TILES, Math.max(0, Number(count) || 0));
+  const overflowCount = Math.max(0, safeTotal - PHOTO_GRID_MAX_TILES);
+
+  if (renderedCount <= 1) {
+    return {
+      width: 0,
+      height: 0,
+      rects: [],
+      renderedCount,
+      overflowCount: 0,
+    };
+  }
+
+  const W = PHOTO_GRID_WIDTH;
+  const P = PHOTO_GRID_PAD;
+  const G = PHOTO_GRID_GAP;
+
+  if (renderedCount === 2) {
+    return {
+      width: W,
+      height: 840,
+      rects: makeRowRects(2, P, 816),
+      renderedCount,
+      overflowCount,
+    };
+  }
+
+  if (renderedCount === 3) {
+    const leftW = 780;
+    const rightX = P + leftW + G;
+    const rightW = W - P - rightX;
+    return {
+      width: W,
+      height: 904,
+      rects: [
+        { x: P, y: P, w: leftW, h: 880 },
+        { x: rightX, y: P, w: rightW, h: 435 },
+        { x: rightX, y: P + 435 + G, w: rightW, h: 435 },
+      ],
+      renderedCount,
+      overflowCount,
+    };
+  }
+
+  if (renderedCount === 4) {
+    const h = 543;
+    return {
+      width: W,
+      height: 1120,
+      rects: [...makeRowRects(2, P, h), ...makeRowRects(2, P + h + G, h)],
+      renderedCount,
+      overflowCount,
+    };
+  }
+
+  if (renderedCount === 5) {
+    const h0 = 520;
+    const h1 = 440;
+    return {
+      width: W,
+      height: 994,
+      rects: [...makeRowRects(2, P, h0), ...makeRowRects(3, P + h0 + G, h1)],
+      renderedCount,
+      overflowCount,
+    };
+  }
+
+  if (renderedCount === 6) {
+    const h = 473;
+    return {
+      width: W,
+      height: 980,
+      rects: [...makeRowRects(3, P, h), ...makeRowRects(3, P + h + G, h)],
+      renderedCount,
+      overflowCount,
+    };
+  }
+
+  if (renderedCount === 7) {
+    const h = 440;
+    return {
+      width: W,
+      height: 1364,
+      rects: [
+        ...makeRowRects(3, P, h),
+        ...makeRowRects(2, P + h + G, h),
+        ...makeRowRects(2, P + (h + G) * 2, h),
+      ],
+      renderedCount,
+      overflowCount,
+    };
+  }
+
+  if (renderedCount === 8) {
+    const h = 440;
+    return {
+      width: W,
+      height: 1364,
+      rects: [
+        ...makeRowRects(3, P, h),
+        ...makeRowRects(3, P + h + G, h),
+        ...makeRowRects(2, P + (h + G) * 2, h),
+      ],
+      renderedCount,
+      overflowCount,
+    };
+  }
+
+  // 9+ tiles: 3x3 grid
+  return {
+    width: W,
+    height: 1384,
+    rects: [
+      ...makeRowRects(3, P, 447),
+      ...makeRowRects(3, P + 447 + G, 446),
+      ...makeRowRects(3, P + 447 + G + 446 + G, 447),
+    ],
+    renderedCount,
+    overflowCount,
+  };
+}
+
+function loadBitmapFromBlob(blob) {
+  const objectUrl = URL.createObjectURL(blob);
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve({ img, objectUrl });
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Không đọc được ảnh'));
+    };
+    img.src = objectUrl;
+  });
+}
+
+function drawCoverTile(ctx, img, rect) {
+  const sw = img.naturalWidth || img.width || 1;
+  const sh = img.naturalHeight || img.height || 1;
+  const srcRatio = sw / sh;
+  const dstRatio = rect.w / rect.h;
+
+  let sx = 0;
+  let sy = 0;
+  let sWidth = sw;
+  let sHeight = sh;
+
+  if (srcRatio > dstRatio) {
+    sWidth = sh * dstRatio;
+    sx = (sw - sWidth) / 2;
+  } else if (srcRatio < dstRatio) {
+    sHeight = sw / dstRatio;
+    sy = (sh - sHeight) / 2;
+  }
+
+  ctx.save();
+  drawCardRect(ctx, rect.x, rect.y, rect.w, rect.h, 14);
+  ctx.clip();
+  ctx.drawImage(img, sx, sy, sWidth, sHeight, rect.x, rect.y, rect.w, rect.h);
+  ctx.restore();
+
+  ctx.save();
+  drawCardRect(ctx, rect.x, rect.y, rect.w, rect.h, 14);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = '#E2E8F0';
+  ctx.stroke();
+  ctx.restore();
+}
+
+async function renderPhotosGridPngWithMeta(images = [], preloadedBlobs = null) {
+  const sourceList = images || [];
+  const targets = sourceList.slice(0, PHOTO_GRID_MAX_TILES);
+  if (targets.length === 0) {
+    throw new Error('Chưa có ảnh phòng nào được chọn');
+  }
+
+  const fetched = await Promise.allSettled(
+    targets.map(async (img) => {
+      const cached = preloadedBlobs?.get(img.id);
+      if (cached) {
+        try {
+          return await cached;
+        } catch {
+          // Fall through to fresh fetch
+        }
+      }
+      return await fetchImageBlob(img, 9000);
+    })
+  );
+
+  const blobs = fetched
+    .filter((res) => res.status === 'fulfilled' && res.value)
+    .map((res) => res.value);
+
+  if (blobs.length === 0) {
+    throw new Error('Không tải được ảnh phòng nào để copy');
+  }
+
+  if (blobs.length === 1) {
+    const singlePng = await blobToPngBlob(blobs[0]);
+    return { blob: singlePng, count: 1 };
+  }
+
+  const loadedResults = await Promise.allSettled(blobs.map((b) => loadBitmapFromBlob(b)));
+  const loaded = loadedResults
+    .filter((r) => r.status === 'fulfilled' && r.value)
+    .map((r) => r.value);
+
+  try {
+    if (loaded.length === 0) {
+      throw new Error('Không đọc được ảnh phòng nào để copy');
+    }
+
+    if (loaded.length === 1) {
+      const singlePng = await blobToPngBlob(blobs[0]);
+      return { blob: singlePng, count: 1 };
+    }
+
+    const layout = computePhotoGridLayout(loaded.length, sourceList.length);
+    const canvas = document.createElement('canvas');
+    canvas.width = layout.width;
+    canvas.height = layout.height;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, layout.width, layout.height);
+
+    layout.rects.forEach((rect, idx) => {
+      const entry = loaded[idx];
+      if (!entry) return;
+      drawCoverTile(ctx, entry.img, rect);
+
+      if (layout.overflowCount > 0 && idx === layout.rects.length - 1) {
+        ctx.save();
+        drawCardRect(ctx, rect.x, rect.y, rect.w, rect.h, 14);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.56)';
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '700 44px "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`+${layout.overflowCount} ảnh`, rect.x + rect.w / 2, rect.y + rect.h / 2);
+        ctx.restore();
+      }
+    });
+
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob((outBlob) => {
+        if (outBlob) resolve(outBlob);
+        else reject(new Error('Không thể ghép ảnh phòng'));
+      }, 'image/png');
+    });
+
+    return { blob, count: loaded.length };
+  } finally {
+    loaded.forEach((entry) => {
+      if (entry?.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+    });
+  }
+}
+
+/**
+ * Render selected room photos into a clean high-res photo-only grid PNG (no text banner).
+ */
+export async function renderPhotosGridPng(images = [], preloadedBlobs = null) {
+  const { blob } = await renderPhotosGridPngWithMeta(images, preloadedBlobs);
+  return blob;
+}
+
+/**
+ * Copy all selected room photos to clipboard as a single crisp PNG (photo-only grid or full-res single).
+ * Passes Promise<Blob> synchronously inside ClipboardItem to preserve browser user-gesture activation.
+ */
+export async function copyAllRoomPhotosToClipboard({ images = [], preloadedBlobs = null }) {
+  if (!images || images.length === 0) {
+    throw new Error('Chưa chọn ảnh phòng nào để copy');
+  }
+  if (!navigator.clipboard || typeof ClipboardItem === 'undefined') {
+    throw new Error('Trình duyệt hiện tại không hỗ trợ copy ảnh trực tiếp vào clipboard');
+  }
+
+  const metaPromise = renderPhotosGridPngWithMeta(images, preloadedBlobs);
+  const pngPromise = metaPromise.then((res) => res.blob);
+
+  try {
+    await navigator.clipboard.write([
+      new ClipboardItem({
+        'image/png': pngPromise,
+      }),
+    ]);
+  } catch {
+    const resolved = await metaPromise;
+    await navigator.clipboard.write([
+      new ClipboardItem({
+        'image/png': resolved.blob,
+      }),
+    ]);
+  }
+
+  const resolvedMeta = await metaPromise;
+  return {
+    copiedCount: resolvedMeta.count,
+    totalSelected: images.length,
+  };
 }
 
 export async function downloadImagesIndividually(images = [], roomCode = '', onProgress) {
@@ -444,7 +794,7 @@ export async function shareMessageAndImagesNative({
   rooms = [],
   images = [],
   preloadedBlobs = null,
-  includeTextCardImage = true,
+  includeTextCardImage = false,
   title = 'Thông tin phòng trọ',
 }) {
   if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {

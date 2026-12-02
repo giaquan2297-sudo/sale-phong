@@ -4,6 +4,7 @@ import {
   buildImageDownloadName,
   buildZaloMessage,
   buildZaloRichHtml,
+  computePhotoGridLayout,
   getImageFetchUrl,
 } from '../../web/src/utils/zaloMessage.js';
 
@@ -90,4 +91,45 @@ test('buildImageDownloadName creates clean numbered filenames per room code and 
   assert.equal(buildImageDownloadName('P201', 0, 'image/jpeg'), 'phong-P201-anh-1.jpg');
   assert.equal(buildImageDownloadName('A 302/T3', 2, 'image/png'), 'phong-A-302-T3-anh-3.png');
   assert.equal(buildImageDownloadName('', 1, 'image/webp'), 'phong-anh-2.webp');
+});
+
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+test('computePhotoGridLayout handles 1..12 photos cleanly within canvas bounds and zero overlap', () => {
+  const single = computePhotoGridLayout(1, 1);
+  assert.equal(single.renderedCount, 1);
+  assert.equal(single.overflowCount, 0);
+  assert.deepEqual(single.rects, []);
+
+  for (const count of [2, 3, 4, 5, 6, 7, 8, 9]) {
+    const layout = computePhotoGridLayout(count, count);
+    assert.equal(layout.width, 1440);
+    assert.ok(layout.height > 0, `height should be positive for count=${count}`);
+    assert.equal(layout.renderedCount, count);
+    assert.equal(layout.overflowCount, 0);
+    assert.equal(layout.rects.length, count, `rects.length should equal count=${count}`);
+
+    for (const r of layout.rects) {
+      assert.ok(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0);
+      assert.ok(r.x + r.w <= layout.width, `right edge fits for count=${count}`);
+      assert.ok(r.y + r.h <= layout.height, `bottom edge fits for count=${count}`);
+    }
+
+    for (let i = 0; i < layout.rects.length; i++) {
+      for (let j = i + 1; j < layout.rects.length; j++) {
+        assert.equal(
+          rectsOverlap(layout.rects[i], layout.rects[j]),
+          false,
+          `tiles ${i} and ${j} must not overlap for count=${count}`
+        );
+      }
+    }
+  }
+
+  const twelve = computePhotoGridLayout(9, 12);
+  assert.equal(twelve.renderedCount, 9);
+  assert.equal(twelve.overflowCount, 3);
+  assert.equal(twelve.rects.length, 9);
 });
