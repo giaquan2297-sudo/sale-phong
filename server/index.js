@@ -18,6 +18,7 @@ import settingsRouter from './routes/settings.js';
 import sharedCartsRouter from './routes/sharedCarts.js';
 import authRouter from './routes/auth.js';
 import leadsRouter from './routes/leads.js';
+import clipboardRouter from './routes/clipboard.js';
 
 export function createApp() {
   const app = express();
@@ -30,6 +31,7 @@ export function createApp() {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);
     }
@@ -186,6 +188,7 @@ export function createApp() {
     });
   });
 
+  app.use('/api/clipboard', clipboardRouter);
   app.use('/api/rooms', roomsRouter);
   app.use('/api/landlords', landlordsRouter);
   app.use('/api', imagesRouter);

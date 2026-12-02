@@ -944,6 +944,86 @@ export async function shareMessageAndImagesNative({
   return { sharedFiles: files.length, photoCount, includedTextCard };
 }
 
+/**
+ * Probe the local Sale Trọ daemon on 127.0.0.1:3000 (or same-origin on localhost)
+ * to check if native multi-file OS clipboard copying is available. Never throws.
+ */
+export async function probeLocalClipboardBridge(timeoutMs = 900) {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    return { available: false, baseUrl: '', platform: '' };
+  }
+
+  const isLocalHost =
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  const baseUrl = isLocalHost ? '' : 'http://127.0.0.1:3000';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(`${baseUrl}/api/clipboard/status`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return { available: false, baseUrl: '', platform: '' };
+    }
+    const data = await resp.json().catch(() => null);
+    if (data?.ok && data?.supported) {
+      return { available: true, baseUrl, platform: data.platform || '' };
+    }
+  } catch {
+    // Local daemon unreachable
+  } finally {
+    clearTimeout(timer);
+  }
+
+  return { available: false, baseUrl: '', platform: '' };
+}
+
+/**
+ * Copy multiple separate full-resolution image files to OS clipboard via the local Sale Trọ bridge.
+ */
+export async function copyMultipleImagesViaLocalBridge(
+  images = [],
+  baseUrl = 'http://127.0.0.1:3000',
+  timeoutMs = 25000
+) {
+  if (!Array.isArray(images) || images.length === 0) {
+    throw new Error('Chưa chọn ảnh phòng nào để copy');
+  }
+
+  const payload = images.slice(0, 20).map((img) => ({
+    id: img.id,
+    drive_file_id: img.drive_file_id || '',
+    url: img.url || '',
+    filename: img.filename || '',
+    room_id: img.room_id || null,
+    roomCode: img.roomCode || '',
+  }));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(`${baseUrl}/api/clipboard/copy-images`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ images: payload }),
+      signal: controller.signal,
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.ok) {
+      throw new Error(data?.error || `HTTP ${resp.status}`);
+    }
+    return {
+      copiedCount: data.count,
+      failedCount: data.failed || 0,
+      files: data.files || [],
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function downloadBlobAsFile(blob, filename = 'phong-tro-anh.png') {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

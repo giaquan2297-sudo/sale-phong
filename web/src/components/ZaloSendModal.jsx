@@ -22,12 +22,13 @@ import {
   blobToPngBlob,
   buildImageDownloadName,
   buildZaloMessage,
-  copyAllRoomPhotosToClipboard,
+  copyMultipleImagesViaLocalBridge,
   copySingleImageToClipboard,
   copyZaloTextToClipboard,
   downloadImagesIndividually,
   fetchImageBlob,
   imageToPngBlob,
+  probeLocalClipboardBridge,
   renderTextInfoCardBlob,
   shareMessageAndImagesNative,
 } from '../utils/zaloMessage';
@@ -94,6 +95,12 @@ export default function ZaloSendModal({ rooms, onClose }) {
   const [showTextCardPreview, setShowTextCardPreview] = useState(false);
   const [textCardPreviewUrl, setTextCardPreviewUrl] = useState('');
   const [readyPhotoCount, setReadyPhotoCount] = useState(0);
+  const [localBridge, setLocalBridge] = useState({
+    checked: false,
+    available: false,
+    baseUrl: '',
+    platform: '',
+  });
   const [isSharingNative, setIsSharingNative] = useState(false);
   const [copiedCartUrl, setCopiedCartUrl] = useState(false);
   const [savedSend, setSavedSend] = useState(false);
@@ -123,6 +130,19 @@ export default function ZaloSendModal({ rooms, onClose }) {
     readyTextCardFileRef.current = null;
     pngCacheRef.current = new Map();
   }, [rooms]);
+
+  // Probe local Sale Trọ server once so Mac/Windows multi-file OS clipboard works even from hosted web
+  useEffect(() => {
+    let cancelled = false;
+    probeLocalClipboardBridge().then((info) => {
+      if (!cancelled) {
+        setLocalBridge({ checked: true, ...info });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Auto-resolve Drive photos when opening modal for rooms without cached images
   useEffect(() => {
@@ -409,7 +429,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
       setCopiedText(true);
       const msg =
         selectedImages.length > 0
-          ? 'Đã copy chữ — Dán (Ctrl+V / Cmd+V) vào Zalo, sau đó bấm "Copy toàn bộ ảnh phòng"!'
+          ? 'Đã copy chữ — Dán (Ctrl+V / Cmd+V) vào Zalo, sau đó bấm "Copy tất cả ảnh riêng"!'
           : 'Đã copy chữ — Dán (Ctrl+V / Cmd+V) vào Zalo!';
       setLastCopyFeedback(msg);
       toast(msg);
@@ -428,16 +448,85 @@ export default function ZaloSendModal({ rooms, onClose }) {
     }
     setIsCopyingAllPhotos(true);
     try {
-      const res = await copyAllRoomPhotosToClipboard({
-        images: selectedImages,
-        preloadedBlobs: rawBlobCacheRef.current,
-      });
-      setCopiedAllPhotos(true);
-      const msg = `Đã copy toàn bộ ${res.copiedCount} ảnh phòng — Bấm Dán (Ctrl+V / Cmd+V) vào Zalo ngay!`;
-      setLastCopyFeedback(msg);
-      toast(msg);
+      let bridge = localBridge;
+      if (!bridge.available) {
+        const reprobe = await probeLocalClipboardBridge(600);
+        if (reprobe.available) {
+          bridge = { checked: true, ...reprobe };
+          setLocalBridge(bridge);
+        }
+      }
+
+      if (bridge.available) {
+        const res = await copyMultipleImagesViaLocalBridge(selectedImages, bridge.baseUrl);
+        setCopiedAllPhotos(true);
+        const msg = `Đã copy ${res.copiedCount} ảnh gốc riêng lẻ vào Clipboard Mac — sang Zalo PC bấm Cmd+V (Ctrl+V) để gửi 1 phát cả ${res.copiedCount} ảnh riêng!`;
+        setLastCopyFeedback(msg);
+        toast(msg);
+        return;
+      }
+
+      if (selectedImages.length === 1) {
+        const img = selectedImages[0];
+        let cachedPromise = pngCacheRef.current.get(img.id);
+        if (!cachedPromise) {
+          cachedPromise = imageToPngBlob(img).catch((err) => {
+            pngCacheRef.current.delete(img.id);
+            throw err;
+          });
+          pngCacheRef.current.set(img.id, cachedPromise);
+        }
+        await copySingleImageToClipboard(img, cachedPromise);
+        setCopiedAllPhotos(true);
+        const msg = 'Đã copy 1 ảnh gốc rõ nét — bấm Dán (Ctrl+V / Cmd+V) vào Zalo!';
+        setLastCopyFeedback(msg);
+        toast(msg);
+        return;
+      }
+
+      if (canNativeShare) {
+        const finalText = composeFinalMessage(cartUrlRef.current || '');
+        const res = await shareMessageAndImagesNative({
+          messageText: finalText,
+          rooms: resolvedRooms,
+          images: selectedImages,
+          preloadedBlobs: rawBlobCacheRef.current,
+          preloadedFiles: readyPhotoFilesRef.current,
+          includeTextCardImage: false,
+          title: `Ảnh ${resolvedRooms.length} phòng trọ`,
+        });
+        if (res.sharedFiles > 0) {
+          setCopiedAllPhotos(true);
+          const msg = `Đã mở chia sẻ ${res.sharedFiles} ảnh gốc tách rời!`;
+          setLastCopyFeedback(msg);
+          toast(msg);
+        }
+        return;
+      }
+
+      // No local bridge & no Web Share: download separate files cleanly (never merge into 1 collage)
+      const roomCode = resolvedRooms.length === 1 ? resolvedRooms[0]?.code || '' : '';
+      setDownloadProgress({ done: 0, total: selectedImages.length });
+      try {
+        const dlRes = await downloadImagesIndividually(
+          selectedImages,
+          roomCode,
+          (done, total) => setDownloadProgress({ done, total })
+        );
+        if (dlRes.downloaded > 0) {
+          const msg = `Trình duyệt web không cho copy nhiều file ảnh rời — đã tự tải ${dlRes.downloaded} ảnh gốc riêng về máy (kéo thả vào Zalo PC), hoặc chạy máy chủ Sale Trọ trên Mac để copy 1 phát!`;
+          setLastCopyFeedback(msg);
+          toast(msg);
+        } else {
+          toast('Không tải được ảnh nào, vui lòng thử lại', 'error');
+        }
+      } finally {
+        setDownloadProgress(null);
+      }
     } catch (err) {
-      toast(err.message || 'Không copy được ảnh phòng vào clipboard', 'error');
+      if (err?.name !== 'AbortError') {
+        toast(err.message || 'Không copy được danh sách ảnh phòng', 'error');
+      }
     } finally {
       setIsCopyingAllPhotos(false);
     }
@@ -944,13 +1033,26 @@ export default function ZaloSendModal({ rooms, onClose }) {
               </div>
             )}
 
-            {/* Primary 2-Button Copy Bar: 1. Copy chữ  |  2. Copy toàn bộ ảnh phòng */}
+            {/* Primary 2-Button Copy Bar: 1. Copy chữ  |  2. Copy tất cả ảnh riêng (không gộp) */}
             <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-              {!canNativeShare && (
-                <p className="text-[11px] text-slate-500 leading-snug">
-                  Mở bằng Safari / điện thoại để dùng nút &ldquo;Gửi 1 chạm (Chữ + tất cả ảnh gốc)&rdquo;, hoặc dùng 2 nút Copy bên dưới trên máy tính.
-                </p>
-              )}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-700">
+                  Copy nhanh gửi Zalo (không gộp ảnh):
+                </span>
+                {localBridge.available ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
+                    <Check className="w-3 h-3" />
+                    <span>
+                      Mac Clipboard sẵn sàng — dán 1 phát ra đủ {selectedImages.length} ảnh rời
+                    </span>
+                  </span>
+                ) : !canNativeShare ? (
+                  <span className="text-[11px] text-slate-500">
+                    Mở trên Safari/iPhone hoặc bật Sale Trọ trên Mac để dán 1 phát nhiều ảnh rời
+                  </span>
+                ) : null}
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
@@ -993,10 +1095,10 @@ export default function ZaloSendModal({ rooms, onClose }) {
                     {selectedImages.length === 0
                       ? 'Phòng chưa có ảnh'
                       : isCopyingAllPhotos
-                        ? `Đang ghép ${selectedImages.length} ảnh...`
+                        ? `Đang copy ${selectedImages.length} ảnh riêng...`
                         : copiedAllPhotos
-                          ? `Đã copy ${selectedImages.length} ảnh!`
-                          : `Copy toàn bộ ảnh phòng (${selectedImages.length})`}
+                          ? `Đã copy ${selectedImages.length} ảnh riêng!`
+                          : `Copy tất cả ảnh riêng (${selectedImages.length})`}
                   </span>
                 </button>
               </div>
@@ -1004,10 +1106,18 @@ export default function ZaloSendModal({ rooms, onClose }) {
               <p className="text-[11px] text-slate-600 leading-snug">
                 {lastCopyFeedback ? (
                   <span className="font-medium text-emerald-700">{lastCopyFeedback}</span>
+                ) : localBridge.available ? (
+                  <span>
+                    Bước 1: bấm <strong>&ldquo;Copy chữ&rdquo;</strong> → Cmd+V vào Zalo. Bước 2: bấm{' '}
+                    <strong>&ldquo;Copy tất cả ảnh riêng&rdquo;</strong> → Cmd+V để gửi 1 phát đủ{' '}
+                    {selectedImages.length} ảnh gốc tách rời (không gộp).
+                  </span>
                 ) : (
                   <span>
-                    Bước 1: bấm <strong>&ldquo;Copy chữ&rdquo;</strong> → dán vào Zalo. Bước 2: bấm{' '}
-                    <strong>&ldquo;Copy toàn bộ ảnh phòng&rdquo;</strong> → dán ngay bên dưới.
+                    Bấm <strong>&ldquo;Copy chữ&rdquo;</strong> để dán nội dung; bấm{' '}
+                    <strong>&ldquo;Copy tất cả ảnh riêng&rdquo;</strong> để chia sẻ / tải đủ{' '}
+                    {selectedImages.length} ảnh gốc tách rời (bật Sale Trọ local trên Mac để dán
+                    Cmd+V 1 phát nhiều ảnh).
                   </span>
                 )}
               </p>
