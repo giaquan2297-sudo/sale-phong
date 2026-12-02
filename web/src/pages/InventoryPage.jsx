@@ -51,6 +51,8 @@ export default function InventoryPage() {
   const toast = useToast();
 
   const [viewMode, setViewMode] = useState('table');
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 60;
   const [filters, setFilters] = useState({
     search: '',
     district: '',
@@ -74,18 +76,26 @@ export default function InventoryPage() {
   useEffect(() => {
     const lid = searchParams.get('landlord_id') || '';
     if (lid !== filters.landlord_id) {
+      setPage(1);
       setFilters((prev) => ({ ...prev, landlord_id: lid }));
     }
   }, [searchParams]);
 
-  const { data: rooms = [], isLoading } = useQuery({
-    queryKey: ['rooms', filters],
-    queryFn: () => api.getRooms(filters),
+  const { data: roomsData, isLoading } = useQuery({
+    queryKey: ['rooms', filters, page],
+    queryFn: () => api.getRooms({ ...filters, page, limit: PAGE_SIZE }),
   });
 
-  const { data: allRoomsSummary = [] } = useQuery({
-    queryKey: ['rooms', 'summary'],
-    queryFn: () => api.getRooms({}),
+  const rooms = useMemo(
+    () => (Array.isArray(roomsData) ? roomsData : roomsData?.items || []),
+    [roomsData]
+  );
+  const totalRooms = roomsData?.total ?? rooms.length;
+  const totalPages = roomsData?.totalPages ?? 1;
+
+  const { data: statsData } = useQuery({
+    queryKey: ['rooms', 'stats'],
+    queryFn: api.getRoomStats,
   });
 
   const { data: landlords = [] } = useQuery({
@@ -93,18 +103,26 @@ export default function InventoryPage() {
     queryFn: api.getLandlords,
   });
 
+  const { data: fullDetailRoom } = useQuery({
+    queryKey: ['room', detailRoomId],
+    queryFn: () => api.getRoom(detailRoomId),
+    enabled: Boolean(detailRoomId),
+  });
+
   const detailRoom = useMemo(
-    () => rooms.find((r) => r.id === detailRoomId) || allRoomsSummary.find((r) => r.id === detailRoomId) || null,
-    [rooms, allRoomsSummary, detailRoomId]
+    () => fullDetailRoom || rooms.find((r) => r.id === detailRoomId) || null,
+    [fullDetailRoom, rooms, detailRoomId]
   );
 
-  const stats = useMemo(() => {
-    const counts = { total: allRoomsSummary.length, trong: 0, sap_trong: 0, da_coc: 0, da_thue: 0 };
-    for (const r of allRoomsSummary) {
-      if (counts[r.status] !== undefined) counts[r.status] += 1;
+  const stats = statsData || { total: 0, trong: 0, sap_trong: 0, da_coc: 0, da_thue: 0, by_district: [] };
+
+  const districtCountMap = useMemo(() => {
+    const m = {};
+    for (const item of stats.by_district || []) {
+      if (item.district) m[item.district] = item;
     }
-    return counts;
-  }, [allRoomsSummary]);
+    return m;
+  }, [stats.by_district]);
 
   const statusMutation = useMutation({
     mutationFn: ({ id, status }) => api.updateRoomStatus(id, status),
@@ -174,6 +192,7 @@ export default function InventoryPage() {
   };
 
   const setFilter = (key, val) => {
+    setPage(1);
     setFilters((prev) => ({ ...prev, [key]: val }));
     if (key === 'landlord_id') {
       if (val) setSearchParams({ landlord_id: val });
@@ -182,6 +201,7 @@ export default function InventoryPage() {
   };
 
   const resetFilters = () => {
+    setPage(1);
     setFilters({
       search: '',
       district: '',
@@ -313,11 +333,14 @@ export default function InventoryPage() {
             className="lg:col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:border-[#0D6E6E]"
           >
             <option value="">Tất cả quận</option>
-            {HANOI_DISTRICTS.map((d) => (
-              <option key={d} value={d}>
-                {d}
-              </option>
-            ))}
+            {HANOI_DISTRICTS.map((d) => {
+              const info = districtCountMap[d];
+              return (
+                <option key={d} value={d}>
+                  {info ? `${d} (${info.available} trống / ${info.total})` : d}
+                </option>
+              );
+            })}
           </select>
 
           <select
@@ -377,6 +400,7 @@ export default function InventoryPage() {
                 onChange={(e) => {
                   if (e.target.value === 'custom') return;
                   const [min, max] = e.target.value.split('|');
+                  setPage(1);
                   setFilters((prev) => ({ ...prev, min_price: min, max_price: max }));
                 }}
                 aria-label="Chọn khoảng giá nhanh"
@@ -422,9 +446,10 @@ export default function InventoryPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
-                    setFilters((prev) => ({ ...prev, min_price: '', max_price: '' }))
-                  }
+                  onClick={() => {
+                    setPage(1);
+                    setFilters((prev) => ({ ...prev, min_price: '', max_price: '' }));
+                  }}
                   aria-label="Xoá lọc giá"
                   className="p-1 rounded text-slate-400 hover:text-slate-700"
                   title="Xoá lọc giá"
@@ -706,6 +731,46 @@ export default function InventoryPage() {
               onSendZalo={(r) => setZaloRooms([r])}
             />
           ))}
+        </div>
+      )}
+
+      {/* Pagination Bar */}
+      {totalRooms > 0 && (
+        <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
+          <div>
+            Hiển thị{' '}
+            <strong className="text-slate-900 tabular-nums">
+              {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, totalRooms)}
+            </strong>{' '}
+            / <strong className="text-slate-900 tabular-nums">{totalRooms.toLocaleString('vi-VN')}</strong> phòng
+            {totalPages > 1 ? ` (Trang ${page} / ${totalPages})` : ''}
+          </div>
+          {totalPages > 1 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => {
+                  setPage((p) => Math.max(1, p - 1));
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                ← Trước
+              </button>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() => {
+                  setPage((p) => Math.min(totalPages, p + 1));
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Sau →
+              </button>
+            </div>
+          )}
         </div>
       )}
 

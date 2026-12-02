@@ -12,6 +12,7 @@ import {
   Upload,
   Copy,
   FileSpreadsheet,
+  ExternalLink,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { HANOI_DISTRICTS } from '../utils/constants';
@@ -90,9 +91,9 @@ export default function SheetsPage() {
     queryFn: api.getLandlords,
   });
 
-  const auth = data?.auth || {};
-  const sources = data?.sources || [];
-  const logs = data?.logs || [];
+  const auth = Array.isArray(data) ? {} : (data?.auth || {});
+  const sources = Array.isArray(data) ? data : (data?.sources || []);
+  const logs = Array.isArray(data) ? [] : (data?.logs || []);
 
   const openCreate = () => {
     setEditing(null);
@@ -390,6 +391,17 @@ export default function SheetsPage() {
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  {s.spreadsheet_id && (
+                    <a
+                      href={`https://docs.google.com/spreadsheets/d/${s.spreadsheet_id}/edit${s.sheet_gid ? `#gid=${s.sheet_gid}` : ''}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-medium"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Mở Sheet</span>
+                    </a>
+                  )}
                   <button
                     type="button"
                     onClick={() => syncOneMutation.mutate(s.id)}

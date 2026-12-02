@@ -46,6 +46,7 @@ export const api = {
     const qs = params.toString();
     return request(`/api/rooms${qs ? `?${qs}` : ''}`);
   },
+  getRoomStats: () => request('/api/rooms/stats'),
   getRoom: (id) => request(`/api/rooms/${id}`),
   createRoom: (payload) => request('/api/rooms', { method: 'POST', body: JSON.stringify(payload) }),
   updateRoom: (id, payload) =>

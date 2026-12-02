@@ -174,7 +174,27 @@ async function ensureSchema(db) {
   } catch {}
 
   try {
+    await db.prepare("ALTER TABLE rooms ADD COLUMN drive_url TEXT DEFAULT ''").run();
+  } catch {}
+
+  try {
     await db.prepare("ALTER TABLE sheet_sources ADD COLUMN sheet_gid TEXT DEFAULT '0'").run();
+  } catch {}
+
+  try {
+    const indexQueries = [
+      'CREATE INDEX IF NOT EXISTS idx_rooms_status_district ON rooms(status, district)',
+      'CREATE INDEX IF NOT EXISTS idx_rooms_price ON rooms(price)',
+      'CREATE INDEX IF NOT EXISTS idx_rooms_landlord ON rooms(landlord_id)',
+      'CREATE INDEX IF NOT EXISTS idx_rooms_updated ON rooms(updated_at DESC, id DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_rooms_sheet_source ON rooms(sheet_source_id, sheet_row_key)',
+      'CREATE INDEX IF NOT EXISTS idx_images_room_id ON images(room_id, is_cover DESC, sort_order ASC)',
+    ];
+    for (const sql of indexQueries) {
+      try {
+        await db.prepare(sql).run();
+      } catch {}
+    }
   } catch {}
 
   try {
@@ -203,8 +223,8 @@ async function ensureSchema(db) {
       code LIKE '%Hoa hồng%' OR code LIKE '%Hoa hồng%' OR 
       code LIKE '%Giá dịch vụ%' OR code LIKE '%Giá nước%' OR code LIKE '%Giá điện%' OR
       code LIKE '%Tiến độ%' OR
-      length(code) > 25 OR
-      price > 50000000
+      length(code) > 60 OR
+      price > 200000000
     )`).run();
   } catch {}
 
@@ -606,6 +626,9 @@ async function syncSheetSource(db, sheetId) {
   for (let tIdx = 0; tIdx < tabs.length; tIdx++) {
     const tab = tabs[tIdx];
     const tabName = tab.name || sheet.sheet_name || 'Sheet1';
+    if (/^(?:tổng\s*quan|nguồn|không\s*đọc\s*được)$/i.test(tabName.trim())) {
+      continue;
+    }
     const tabGid = tab.gid || sheet.sheet_gid || '0';
     const isGenericTabName = /^(?:sheet\s*\d*|trang\s*tính\s*\d*|phòng\s*trống|bảng\s*hàng)$/i.test(tabName.trim());
 
@@ -1834,6 +1857,299 @@ export async function onRequest(context) {
 
     // ROOMS
     if (resource === 'rooms') {
+      if (idOrSub === 'stats' && request.method === 'GET') {
+        const statusRes = await db.prepare('SELECT status, count(*) as c FROM rooms GROUP BY status').all();
+        const counts = { total: 0, trong: 0, sap_trong: 0, da_coc: 0, da_thue: 0 };
+        for (const r of statusRes.results || []) {
+          const cnt = Number(r.c) || 0;
+          counts.total += cnt;
+          if (counts[r.status] !== undefined) counts[r.status] += cnt;
+        }
+        const distRes = await db
+          .prepare(`
+            SELECT
+              district,
+              count(*) as total,
+              SUM(CASE WHEN status IN ('trong', 'sap_trong') THEN 1 ELSE 0 END) as available
+            FROM rooms
+            GROUP BY district
+            ORDER BY available DESC, total DESC
+          `)
+          .all();
+        return jsonResponse({
+          ...counts,
+          by_district: distRes.results || [],
+        });
+      }
+
+      if (idOrSub === 'bulk-import' && request.method === 'POST') {
+        const authUser = await verifyAuth(request);
+        if (!authUser || authUser.role !== 'admin') {
+          return errorResponse('Chỉ quản trị viên mới được phép nhập hàng loạt', 403);
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const importAction = body.action || '';
+
+        if (importAction === 'init-source') {
+          const spreadsheetId = String(body.spreadsheet_id || '').trim();
+          if (!spreadsheetId) return errorResponse('Thiếu spreadsheet_id');
+
+          let existingSource = await db
+            .prepare('SELECT id FROM sheet_sources WHERE spreadsheet_id = ? LIMIT 1')
+            .bind(spreadsheetId)
+            .first();
+          let sheetSourceId = existingSource?.id || null;
+
+          if (!sheetSourceId) {
+            const sRes = await db
+              .prepare(`
+                INSERT INTO sheet_sources (
+                  name, spreadsheet_id, sheet_name, header_row,
+                  column_map, status_rules, default_district, sheet_gid, enabled
+                ) VALUES (?, ?, ?, 1, '{}', '{}', ?, ?, 1)
+              `)
+              .bind(
+                String(body.name || 'Bảng Hàng Theo Khu Vực').trim(),
+                spreadsheetId,
+                String(body.sheet_name || 'Tổng quan').trim(),
+                String(body.default_district || 'Nam Từ Liêm').trim(),
+                String(body.sheet_gid || '0').trim()
+              )
+              .run();
+            sheetSourceId = sRes.meta?.last_row_id;
+          }
+
+          const landlordMap = {};
+          const incomingLandlords = Array.isArray(body.landlords) ? body.landlords : [];
+          if (incomingLandlords.length > 0) {
+            const existingLandlordsRes = await db.prepare('SELECT id, name FROM landlords').all();
+            for (const l of existingLandlordsRes.results || []) {
+              landlordMap[String(l.name || '').trim().toLowerCase()] = l.id;
+            }
+
+            const toInsert = [];
+            for (const l of incomingLandlords) {
+              const lName = String(l?.name || '').trim();
+              if (!lName) continue;
+              const key = lName.toLowerCase();
+              if (!landlordMap[key]) {
+                toInsert.push({
+                  key,
+                  name: lName,
+                  phone: String(l.phone || '').trim(),
+                  note: String(l.note || '').trim(),
+                });
+                landlordMap[key] = -1;
+              }
+            }
+
+            for (let i = 0; i < toInsert.length; i += 40) {
+              const chunk = toInsert.slice(i, i + 40);
+              await db.batch(
+                chunk.map((l) =>
+                  db
+                    .prepare('INSERT INTO landlords (name, phone, zalo, note) VALUES (?, ?, ?, ?)')
+                    .bind(l.name, l.phone, l.phone, l.note)
+                )
+              );
+            }
+
+            if (toInsert.length > 0) {
+              const refreshed = await db.prepare('SELECT id, name FROM landlords').all();
+              for (const l of refreshed.results || []) {
+                landlordMap[String(l.name || '').trim().toLowerCase()] = l.id;
+              }
+            }
+          }
+
+          return jsonResponse({ ok: true, sheet_source_id: sheetSourceId, landlord_map: landlordMap });
+        }
+
+        if (importAction === 'upsert-batch') {
+          const sheetSourceId = Number(body.sheet_source_id);
+          const incomingRooms = Array.isArray(body.rooms) ? body.rooms.slice(0, 80) : [];
+          if (!sheetSourceId || incomingRooms.length === 0) {
+            return jsonResponse({ ok: true, added: 0, updated: 0, images_added: 0 });
+          }
+
+          const rowKeys = incomingRooms.map((r) => String(r.sheet_row_key || '').trim()).filter(Boolean);
+          const existingMap = new Map();
+          if (rowKeys.length > 0) {
+            const ph = rowKeys.map(() => '?').join(',');
+            const exRes = await db
+              .prepare(`SELECT id, sheet_row_key FROM rooms WHERE sheet_source_id = ? AND sheet_row_key IN (${ph})`)
+              .bind(sheetSourceId, ...rowKeys)
+              .all();
+            for (const r of exRes.results || []) {
+              existingMap.set(r.sheet_row_key, r.id);
+            }
+          }
+
+          let added = 0;
+          let updated = 0;
+          const stmts = [];
+
+          for (const r of incomingRooms) {
+            const rowKey = String(r.sheet_row_key || '').trim();
+            if (!rowKey) continue;
+            const existingId = existingMap.get(rowKey);
+
+            if (existingId) {
+              updated++;
+              stmts.push(
+                db
+                  .prepare(`
+                    UPDATE rooms SET
+                      landlord_id = ?, code = ?, address = ?, street = ?, district = ?,
+                      price = ?, deposit = ?, area_m2 = ?, room_type = ?, amenities = ?,
+                      electric_price = ?, water_price = ?, status = ?, available_from = ?,
+                      description = ?, private_note = ?, sheet_url = ?, drive_url = ?,
+                      updated_at = datetime('now', 'localtime')
+                    WHERE id = ?
+                  `)
+                  .bind(
+                    r.landlord_id ?? null,
+                    String(r.code || '').slice(0, 60),
+                    String(r.address || ''),
+                    String(r.street || ''),
+                    String(r.district || 'Chưa xác định'),
+                    Number(r.price) || 0,
+                    Number(r.deposit) || 0,
+                    r.area_m2 !== undefined && r.area_m2 !== null ? Number(r.area_m2) : null,
+                    String(r.room_type || 'Khép kín'),
+                    String(r.amenities || ''),
+                    String(r.electric_price || ''),
+                    String(r.water_price || ''),
+                    String(r.status || 'trong'),
+                    String(r.available_from || ''),
+                    String(r.description || ''),
+                    String(r.private_note || ''),
+                    String(r.sheet_url || ''),
+                    String(r.drive_url || ''),
+                    existingId
+                  )
+              );
+            } else {
+              added++;
+              stmts.push(
+                db
+                  .prepare(`
+                    INSERT INTO rooms (
+                      landlord_id, code, address, street, district, price, deposit,
+                      area_m2, room_type, amenities, electric_price, water_price,
+                      status, available_from, description, private_note, source,
+                      sheet_source_id, sheet_row_key, sheet_url, drive_url
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sheet', ?, ?, ?, ?)
+                  `)
+                  .bind(
+                    r.landlord_id ?? null,
+                    String(r.code || '').slice(0, 60),
+                    String(r.address || ''),
+                    String(r.street || ''),
+                    String(r.district || 'Chưa xác định'),
+                    Number(r.price) || 0,
+                    Number(r.deposit) || 0,
+                    r.area_m2 !== undefined && r.area_m2 !== null ? Number(r.area_m2) : null,
+                    String(r.room_type || 'Khép kín'),
+                    String(r.amenities || ''),
+                    String(r.electric_price || ''),
+                    String(r.water_price || ''),
+                    String(r.status || 'trong'),
+                    String(r.available_from || ''),
+                    String(r.description || ''),
+                    String(r.private_note || ''),
+                    sheetSourceId,
+                    rowKey,
+                    String(r.sheet_url || ''),
+                    String(r.drive_url || '')
+                  )
+              );
+            }
+          }
+
+          if (stmts.length > 0) {
+            await db.batch(stmts);
+          }
+
+          // Insert images for rooms with provided image_urls that do not yet have any images
+          let imagesAdded = 0;
+          const roomsWithPhotos = incomingRooms.filter(
+            (r) => r.sheet_row_key && Array.isArray(r.image_urls) && r.image_urls.length > 0
+          );
+          if (roomsWithPhotos.length > 0) {
+            const photoKeys = roomsWithPhotos.map((r) => String(r.sheet_row_key).trim());
+            const phKeys = photoKeys.map(() => '?').join(',');
+            const idRes = await db
+              .prepare(`SELECT id, sheet_row_key FROM rooms WHERE sheet_source_id = ? AND sheet_row_key IN (${phKeys})`)
+              .bind(sheetSourceId, ...photoKeys)
+              .all();
+            const keyToRoomId = new Map();
+            const targetRoomIds = [];
+            for (const row of idRes.results || []) {
+              keyToRoomId.set(row.sheet_row_key, row.id);
+              targetRoomIds.push(row.id);
+            }
+
+            const existingImgCounts = new Map();
+            if (targetRoomIds.length > 0) {
+              const phIds = targetRoomIds.map(() => '?').join(',');
+              const imgCntRes = await db
+                .prepare(`SELECT room_id, count(*) as c FROM images WHERE room_id IN (${phIds}) GROUP BY room_id`)
+                .bind(...targetRoomIds)
+                .all();
+              for (const row of imgCntRes.results || []) {
+                existingImgCounts.set(row.room_id, Number(row.c) || 0);
+              }
+            }
+
+            const imgStmts = [];
+            for (const r of roomsWithPhotos) {
+              const rId = keyToRoomId.get(String(r.sheet_row_key).trim());
+              if (!rId || (existingImgCounts.get(rId) || 0) > 0) continue;
+              const urls = r.image_urls.slice(0, 6);
+              for (let pIdx = 0; pIdx < urls.length; pIdx++) {
+                imgStmts.push(
+                  db
+                    .prepare('INSERT INTO images (room_id, remote_url, is_cover, sort_order) VALUES (?, ?, ?, ?)')
+                    .bind(rId, String(urls[pIdx]), pIdx === 0 ? 1 : 0, pIdx)
+                );
+                imagesAdded++;
+              }
+            }
+
+            for (let i = 0; i < imgStmts.length; i += 80) {
+              await db.batch(imgStmts.slice(i, i + 80));
+            }
+          }
+
+          return jsonResponse({ ok: true, added, updated, images_added: imagesAdded });
+        }
+
+        if (importAction === 'finish-source') {
+          const sheetSourceId = Number(body.sheet_source_id);
+          if (!sheetSourceId) return errorResponse('Thiếu sheet_source_id');
+          const summaryName = String(body.sheet_name || '15 khu vực Hà Nội').slice(0, 120);
+          await db
+            .prepare("UPDATE sheet_sources SET sheet_name = ?, last_synced_at = datetime('now', 'localtime'), last_error = '' WHERE id = ?")
+            .bind(summaryName, sheetSourceId)
+            .run();
+          await db
+            .prepare('INSERT INTO sync_logs (sheet_source_id, finished_at, added, updated, removed, error) VALUES (?, datetime("now", "localtime"), ?, ?, ?, ?)')
+            .bind(
+              sheetSourceId,
+              Number(body.added) || 0,
+              Number(body.updated) || 0,
+              Number(body.removed) || 0,
+              String(body.error || '')
+            )
+            .run();
+          return jsonResponse({ ok: true, sheet_source_id: sheetSourceId });
+        }
+
+        return errorResponse('Action bulk-import không hợp lệ');
+      }
+
       if (idOrSub === 'bulk-status' && request.method === 'PATCH') {
         const { ids, status } = await request.json().catch(() => ({}));
         if (!Array.isArray(ids) || ids.length === 0 || !status) return errorResponse('Dữ liệu không hợp lệ');
@@ -1892,8 +2208,26 @@ export async function onRequest(context) {
           `).bind(roomId).first();
           if (!room) return errorResponse('Không tìm thấy phòng', 404);
 
-          const images = await db.prepare('SELECT * FROM images WHERE room_id = ? ORDER BY is_cover DESC, sort_order ASC, id ASC').bind(roomId).all();
-          room.images = (images.results || []).map((img) => ({
+          let images = await db.prepare('SELECT * FROM images WHERE room_id = ? ORDER BY is_cover DESC, sort_order ASC, id ASC').bind(roomId).all();
+          let imgRows = images.results || [];
+          if (imgRows.length === 0 && room.drive_url) {
+            try {
+              const drivePhotos = await resolveDriveFolderImages(room.drive_url);
+              if (drivePhotos.length > 0) {
+                const topPhotos = drivePhotos.slice(0, 8);
+                await db.batch(
+                  topPhotos.map((p, pIdx) =>
+                    db
+                      .prepare('INSERT INTO images (room_id, remote_url, is_cover, sort_order) VALUES (?, ?, ?, ?)')
+                      .bind(roomId, p.url, pIdx === 0 ? 1 : 0, pIdx)
+                  )
+                );
+                const reloaded = await db.prepare('SELECT * FROM images WHERE room_id = ? ORDER BY is_cover DESC, sort_order ASC, id ASC').bind(roomId).all();
+                imgRows = reloaded.results || [];
+              }
+            } catch {}
+          }
+          room.images = imgRows.map((img) => ({
             ...img,
             url: img.remote_url || (img.filename ? `/images/${img.room_id}/${img.filename}` : ''),
           }));
@@ -1940,71 +2274,116 @@ export async function onRequest(context) {
         const params = url.searchParams;
         const statusParam = params.get('status');
         const district = params.get('district');
+        const roomType = params.get('room_type');
+        const landlordId = params.get('landlord_id');
+        const sheetSourceId = params.get('sheet_source_id');
         const minPrice = params.get('min_price');
         const maxPrice = params.get('max_price');
-        const q = params.get('q');
+        const q = params.get('q') || params.get('search');
         const sort = params.get('sort') || 'updated_desc';
+        const isPaginated = params.has('page');
 
-        let sql = `
-          SELECT r.*, l.name as landlord_name, l.phone as landlord_phone, l.zalo as landlord_zalo
-          FROM rooms r
-          LEFT JOIN landlords l ON r.landlord_id = l.id
-          WHERE 1=1
-        `;
+        let whereSql = ' WHERE 1=1';
         const bindings = [];
 
         if (statusParam) {
           const statuses = statusParam.split(',').map((s) => s.trim()).filter(Boolean);
           if (statuses.length > 0) {
             const placeholders = statuses.map(() => '?').join(',');
-            sql += ` AND r.status IN (${placeholders})`;
+            whereSql += ` AND r.status IN (${placeholders})`;
             bindings.push(...statuses);
           }
         }
 
         if (district) {
-          sql += ' AND r.district = ?';
+          whereSql += ' AND r.district = ?';
           bindings.push(district);
         }
 
+        if (roomType) {
+          whereSql += ' AND r.room_type = ?';
+          bindings.push(roomType);
+        }
+
+        if (landlordId && !isNaN(Number(landlordId))) {
+          whereSql += ' AND r.landlord_id = ?';
+          bindings.push(Number(landlordId));
+        }
+
+        if (sheetSourceId && !isNaN(Number(sheetSourceId))) {
+          whereSql += ' AND r.sheet_source_id = ?';
+          bindings.push(Number(sheetSourceId));
+        }
+
         if (minPrice && !isNaN(Number(minPrice))) {
-          sql += ' AND r.price >= ?';
+          whereSql += ' AND r.price >= ?';
           bindings.push(Number(minPrice));
         }
 
         if (maxPrice && !isNaN(Number(maxPrice))) {
-          sql += ' AND r.price <= ?';
+          whereSql += ' AND r.price <= ?';
           bindings.push(Number(maxPrice));
         }
 
-        if (q) {
-          sql += ' AND (r.address LIKE ? OR r.code LIKE ? OR r.street LIKE ? OR r.district LIKE ? OR r.description LIKE ?)';
+        if (q && q.trim()) {
+          whereSql += ' AND (r.address LIKE ? OR r.code LIKE ? OR r.street LIKE ? OR r.district LIKE ? OR r.description LIKE ? OR r.amenities LIKE ? OR l.name LIKE ?)';
           const term = `%${q.trim()}%`;
-          bindings.push(term, term, term, term, term);
+          bindings.push(term, term, term, term, term, term, term);
         }
 
+        let orderSql = ' ORDER BY r.updated_at DESC, r.id DESC';
         if (sort === 'price_asc') {
-          sql += ' ORDER BY r.price ASC, r.id DESC';
+          orderSql = ' ORDER BY r.price ASC, r.id DESC';
         } else if (sort === 'price_desc') {
-          sql += ' ORDER BY r.price DESC, r.id DESC';
-        } else if (sort === 'created_desc') {
-          sql += ' ORDER BY r.created_at DESC';
-        } else {
-          sql += ' ORDER BY r.updated_at DESC, r.id DESC';
+          orderSql = ' ORDER BY r.price DESC, r.id DESC';
+        } else if (sort === 'created_desc' || sort === 'newest') {
+          orderSql = ' ORDER BY r.id DESC';
         }
 
-        const roomsRes = await db.prepare(sql).bind(...bindings).all();
+        let total = 0;
+        let page = 1;
+        let limit = 300;
+        if (isPaginated) {
+          page = Math.max(1, Number(params.get('page')) || 1);
+          limit = Math.min(200, Math.max(1, Number(params.get('limit')) || 60));
+          const countRow = await db
+            .prepare(`SELECT count(*) as total FROM rooms r LEFT JOIN landlords l ON r.landlord_id = l.id${whereSql}`)
+            .bind(...bindings)
+            .first();
+          total = Number(countRow?.total) || 0;
+        } else if (params.has('limit')) {
+          limit = Math.min(1000, Math.max(1, Number(params.get('limit')) || 300));
+        }
+
+        const offset = (page - 1) * limit;
+        const dataSql = `
+          SELECT r.*, l.name as landlord_name, l.phone as landlord_phone, l.zalo as landlord_zalo
+          FROM rooms r
+          LEFT JOIN landlords l ON r.landlord_id = l.id
+          ${whereSql}
+          ${orderSql}
+          LIMIT ? OFFSET ?
+        `;
+        const roomsRes = await db.prepare(dataSql).bind(...bindings, limit, offset).all();
         const rooms = roomsRes.results || [];
 
-        // Attach images
-        const allImagesRes = await db.prepare('SELECT * FROM images ORDER BY is_cover DESC, sort_order ASC, id ASC').all();
+        // Attach images ONLY for the returned room IDs (scoped in chunks of 80 for D1)
         const imagesByRoom = {};
-        for (const img of allImagesRes.results || []) {
-          if (!imagesByRoom[img.room_id]) imagesByRoom[img.room_id] = [];
-          imagesByRoom[img.room_id].push({
-            ...img,
-            url: img.remote_url || (img.filename ? `/images/${img.room_id}/${img.filename}` : ''),
-          });
+        const roomIds = rooms.map((r) => r.id).filter(Boolean);
+        for (let i = 0; i < roomIds.length; i += 80) {
+          const chunk = roomIds.slice(i, i + 80);
+          const ph = chunk.map(() => '?').join(',');
+          const imgRes = await db
+            .prepare(`SELECT * FROM images WHERE room_id IN (${ph}) ORDER BY is_cover DESC, sort_order ASC, id ASC`)
+            .bind(...chunk)
+            .all();
+          for (const img of imgRes.results || []) {
+            if (!imagesByRoom[img.room_id]) imagesByRoom[img.room_id] = [];
+            imagesByRoom[img.room_id].push({
+              ...img,
+              url: img.remote_url || (img.filename ? `/images/${img.room_id}/${img.filename}` : ''),
+            });
+          }
         }
 
         const sheetSourcesRes = await db.prepare('SELECT id, spreadsheet_id FROM sheet_sources').all();
@@ -2022,6 +2401,15 @@ export async function onRequest(context) {
           }
         }
 
+        if (isPaginated) {
+          return jsonResponse({
+            items: rooms,
+            total,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(total / limit)),
+          });
+        }
         return jsonResponse(rooms);
       }
 
@@ -2100,9 +2488,14 @@ export async function onRequest(context) {
 
       if (request.method === 'GET') {
         const landlords = await db.prepare(`
-          SELECT l.*, (SELECT count(*) FROM rooms r WHERE r.landlord_id = l.id) as room_count
+          SELECT l.*, COALESCE(rc.room_count, 0) as room_count
           FROM landlords l
-          ORDER BY l.id DESC
+          LEFT JOIN (
+            SELECT landlord_id, count(*) as room_count
+            FROM rooms
+            GROUP BY landlord_id
+          ) rc ON rc.landlord_id = l.id
+          ORDER BY room_count DESC, l.name ASC
         `).all();
         return jsonResponse(landlords.results || []);
       }
@@ -2862,12 +3255,37 @@ export async function onRequest(context) {
 
       if (request.method === 'GET') {
         const sheets = await db.prepare(`
-          SELECT s.*, l.name as landlord_name
+          SELECT s.*, l.name as landlord_name,
+            (SELECT count(*) FROM rooms r WHERE r.sheet_source_id = s.id) as room_count
           FROM sheet_sources s
           LEFT JOIN landlords l ON s.landlord_id = l.id
           ORDER BY s.id DESC
         `).all();
-        return jsonResponse(sheets.results || []);
+        const logs = await db.prepare(`
+          SELECT sl.*, ss.name as sheet_name
+          FROM sync_logs sl
+          LEFT JOIN sheet_sources ss ON sl.sheet_source_id = ss.id
+          ORDER BY sl.id DESC
+          LIMIT 30
+        `).all().catch(() => ({ results: [] }));
+        const saSetting = await db
+          .prepare("SELECT value FROM settings WHERE key = 'google_service_account_json'")
+          .first()
+          .catch(() => null);
+        let serviceAccountEmail = '';
+        if (saSetting?.value) {
+          try {
+            serviceAccountEmail = JSON.parse(saSetting.value).client_email || '';
+          } catch {}
+        }
+        return jsonResponse({
+          auth: {
+            configured: Boolean(serviceAccountEmail),
+            serviceAccountEmail,
+          },
+          sources: sheets.results || [],
+          logs: logs.results || [],
+        });
       }
     }
 

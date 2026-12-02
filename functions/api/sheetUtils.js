@@ -384,6 +384,13 @@ export function parsePrice(raw) {
   // Ignore Vietnamese phone numbers (e.g. "0865599604", "0982379505")
   if (/^0\d{8,10}$/.test(str.replace(/[\s.-]/g, ''))) return 0;
 
+  // Strip trailing parenthetical notes when there is a primary price before '(' e.g. "2tr5 (Thêm tủ lạnh 2tr650k)"
+  const parenIdx = str.indexOf('(');
+  if (parenIdx > 0) {
+    const beforeParen = str.slice(0, parenIdx).trim();
+    if (beforeParen) str = beforeParen;
+  }
+
   // Ignore room types ("1N1K", "2N1K", "1N1B"), area ("25m2", "27m3"), dates ("1/12"), or room codes ("P201")
   if (/\b[1-4]n\s*\+?\s*[1-2][kbh]/i.test(str)) return 0;
   if (/^\d+(?:[.,]\d+)?\s*(?:m2|m²|m3)\b/i.test(str)) return 0;
@@ -414,7 +421,7 @@ export function parsePrice(raw) {
   }
 
   // Strip currency words/symbols
-  str = str.replace(/đồng|vnd|vnđ|đ|\/tháng|\/th|tháng/g, '').trim();
+  str = str.replace(/đồng|vnd|vnđ|₫|đ|\/tháng|\/th|tháng/g, '').trim();
   if (!str || /^-/.test(str)) return 0;
 
   // Pattern like "3 triệu rưỡi"
@@ -424,7 +431,7 @@ export function parsePrice(raw) {
   }
 
   // Handle "X triệu Y" / "XtrY" / "3m5"
-  const trSplitMatch = str.match(/^(\d+)\s*(?:tr|triệu|trieu|m(?!2|²|3))\s*(\d+)(?:k|tr)?$/i);
+  const trSplitMatch = str.match(/^(\d+)\s*(?:tr|triệu|trieu|m(?!2|²|3))\s*(\d+)(?:\s*(?:k|tr))?(?=$|\s)/i);
   if (trSplitMatch) {
     const millions = parseInt(trSplitMatch[1], 10);
     const fracStr = trSplitMatch[2];
@@ -520,12 +527,12 @@ export function extractElectricAndWater(text) {
   let electric = '';
   let water = '';
 
-  const elecMatch = s.match(/(?:^|[^\p{L}\p{N}])(?:giá\s*điện|tiền\s*điện|điện)\s*[:=-]?\s*(giá\s*dân|nhà\s*nước|\d+(?:[.,]\d+)?\s*(?:k|đ|đồng|nghìn)(?:\s*\/\s*(?:số|kwh|kw))?)/iu);
+  const elecMatch = s.match(/(?:^|[^\p{L}\p{N}])(?:giá\s*điện|tiền\s*điện|điện)\s*[:=-]?\s*(giá\s*dân|nhà\s*nước|\d+(?:[.,]\d+)?\s*(?:k|đ|đồng|nghìn)(?:\s*\/\s*(?:số|kwh|kw))?|\d{1,3}(?:[.,]\d{3})+|\d{3,6})(?=$|[\s,;./\n]|\/)/iu);
   if (elecMatch) {
     electric = elecMatch[1].trim().replace(/\s+/g, ' ');
   }
 
-  const waterMatch = s.match(/(?:^|[^\p{L}\p{N}])(?:giá\s*nước|tiền\s*nước|nước)\s*[:=-]?\s*(giá\s*dân|nhà\s*nước|\d+(?:[.,]\d+)?\s*(?:k|đ|đồng|nghìn)?(?:\s*\/\s*(?:khối|m3|m³|người|ng|tháng))?)/iu);
+  const waterMatch = s.match(/(?:^|[^\p{L}\p{N}])(?:giá\s*nước|tiền\s*nước|nước)\s*[:=-]?\s*(giá\s*dân|nhà\s*nước|\d+(?:[.,]\d+)?\s*(?:k|đ|đồng|nghìn)?(?:\s*\/\s*(?:khối|m3|m³|người|ng|tháng))?|\d{1,3}(?:[.,]\d{3})+|\d{2,6})(?=$|[\s,;./\n]|\/)/iu);
   if (waterMatch) {
     water = waterMatch[1].trim().replace(/\s+/g, ' ');
   }
@@ -588,10 +595,26 @@ export function normalizeStatus(rawValue, statusRules = {}) {
   if (/(?:\d{1,2}\/\d{1,2}|trống từ|ra ngày|hết hạn|cuối tháng|đầu tháng|chuẩn bị ra|sắp ra|ở đến)/i.test(text)) {
     return 'sap_trong';
   }
-  if (text.includes('đã thuê') || text.includes('da thue') || text.includes('đang ở') || text.includes('dang o') || text.includes('hết') || text.includes('full') || text.includes('kín') || text.includes('đã cho thuê')) {
+  if (
+    text.includes('đã thuê') ||
+    text.includes('da thue') ||
+    text.includes('đang ở') ||
+    text.includes('dang o') ||
+    text.includes('hết') ||
+    text.includes('full') ||
+    text.includes('kín') ||
+    text.includes('đã cho thuê') ||
+    text.includes('chuyển nhượng') ||
+    text.includes('chuyen nhuong') ||
+    text.includes('không còn') ||
+    text.includes('khong con') ||
+    text.includes('đã bán') ||
+    text.includes('ngừng') ||
+    text.includes('tạm dừng')
+  ) {
     return 'da_thue';
   }
-  if (text.includes('cọc') || text.includes('coc')) {
+  if (text.includes('cọc') || text.includes('coc') || text.includes('giữ chỗ') || text.includes('giu cho')) {
     return 'da_coc';
   }
   if (text.includes('ct') || text.includes('chuẩn bị') || text.includes('chuan bi') || text.includes('sắp') || text.includes('sap') || text.includes('chờ') || text.includes('cho')) {

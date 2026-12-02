@@ -128,6 +128,18 @@ export default function RoomDetailDrawer({
                   <ExternalLink className="w-3 h-3 text-emerald-600 opacity-70" />
                 </a>
               )}
+              {room.drive_url && (
+                <a
+                  href={room.drive_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-50 hover:bg-sky-100 border border-sky-300 text-xs font-semibold text-sky-800 transition-colors shadow-xs"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-sky-600" />
+                  <span>Mở Drive ảnh</span>
+                  <ExternalLink className="w-3 h-3 text-sky-600 opacity-70" />
+                </a>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
               Cập nhật lần cuối: {formatDateTime(room.updated_at)}
@@ -230,7 +242,19 @@ export default function RoomDetailDrawer({
           )}
 
           {/* Drive Photo Attacher */}
-          <div className="pt-1">
+          <div className="pt-1 flex flex-wrap items-center gap-3">
+            {room.drive_url && (
+              <a
+                href={room.drive_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs text-sky-700 hover:underline font-medium"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>Mở thư mục Drive ảnh phòng</span>
+                <ExternalLink className="w-3 h-3 opacity-70" />
+              </a>
+            )}
             {!showDriveForm ? (
               <button
                 type="button"
