@@ -200,6 +200,34 @@ async function ensureSchema(db) {
   } catch {}
 
   try {
+    const dirty = await db.prepare("SELECT id, sheet_url FROM rooms WHERE sheet_source_id = 13 AND sheet_row_key LIKE '%::%'").all();
+    if ((dirty.results || []).length > 0) {
+      await db.prepare(`
+        DELETE FROM images WHERE room_id IN (
+          SELECT r.id FROM rooms r
+          WHERE r.sheet_source_id = 13 AND r.sheet_url != ''
+            AND r.id NOT IN (SELECT MIN(id) FROM rooms WHERE sheet_source_id = 13 AND sheet_url != '' GROUP BY sheet_url)
+        )
+      `).run();
+      await db.prepare(`
+        DELETE FROM rooms WHERE sheet_source_id = 13 AND sheet_url != '' AND id NOT IN (
+          SELECT MIN(id) FROM rooms WHERE sheet_source_id = 13 AND sheet_url != '' GROUP BY sheet_url
+        )
+      `).run();
+      const fixStmts = [];
+      for (const r of dirty.results || []) {
+        const m = String(r.sheet_url || '').match(/#gid=(\d+)&range=(\d+):/);
+        if (m) {
+          fixStmts.push(db.prepare('UPDATE rooms SET sheet_row_key = ? WHERE id = ?').bind(`G${m[1]}:R${m[2]}`, r.id));
+        }
+      }
+      for (let i = 0; i < fixStmts.length; i += 80) {
+        await db.batch(fixStmts.slice(i, i + 80));
+      }
+    }
+  } catch {}
+
+  try {
     // Delete stale rooms for sheet 3 that don't match the actual sheet (ids <= 124)
     await db.prepare("DELETE FROM rooms WHERE sheet_source_id = 3 AND id <= 124").run();
   } catch {}
@@ -3566,6 +3594,10 @@ export async function onRequest(context) {
             if (!sheet) return errorResponse('Không tìm thấy nguồn bảng hàng', 404);
             const res = await syncSingleRegionalTab(db, sheet, String(body.tab_name || 'Sheet1'), String(body.tab_gid));
             return jsonResponse(res);
+          }
+          const sheetMeta = await db.prepare('SELECT id, spreadsheet_id FROM sheet_sources WHERE id = ?').bind(sheetId).first();
+          if (sheetMeta?.spreadsheet_id === '1aSTNoVSR14VCfxjvQYR0KQhZrFWpjDhpWyALbQWIt2Y') {
+            return errorResponse('Bảng Hàng Theo Khu Vực có 15 tab lớn — vui lòng bấm "Đồng bộ ngay" trên trang Quản lý Sheet để đồng bộ lần lượt từng tab.', 400);
           }
           const res = await syncSheetSource(db, sheetId);
           return jsonResponse({ ok: true, ...res });
