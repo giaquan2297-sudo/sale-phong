@@ -66,6 +66,7 @@ export default function SheetsPage() {
   const [showQuickAddModal, setShowQuickAddModal] = useState(false);
   const [keyJsonText, setKeyJsonText] = useState('');
   const [editing, setEditing] = useState(null);
+  const [syncProgress, setSyncProgress] = useState(null);
 
   useEscapeKey(() => setShowKeyModal(false), showKeyModal);
   useEscapeKey(() => setShowModal(false), showModal && !showKeyModal);
@@ -149,27 +150,83 @@ export default function SheetsPage() {
     onError: (err) => toast(err.message, 'error'),
   });
 
+  const syncSourceSmart = async (source) => {
+    const tabRes = await api.getSheetTabs(source.id).catch(() => null);
+    const tabs = tabRes?.tabs || [];
+    if (tabs.length > 1 && (source.room_count > 100 || tabs.length > 8)) {
+      let added = 0;
+      let updated = 0;
+      let unchanged = 0;
+      let removed = 0;
+      try {
+        for (let i = 0; i < tabs.length; i++) {
+          const t = tabs[i];
+          setSyncProgress({
+            sheetId: source.id,
+            sheetName: source.name || `Sheet #${source.id}`,
+            label: t.name,
+            current: i + 1,
+            total: tabs.length,
+          });
+          const r = await api.syncSheet(source.id, { tab_gid: t.gid, tab_name: t.name });
+          added += Number(r.added) || 0;
+          updated += Number(r.updated) || 0;
+          unchanged += Number(r.unchanged) || 0;
+          removed += Number(r.removed) || 0;
+        }
+        await api.syncSheet(source.id, { finalize: true, added, updated, removed });
+        return { added, updated, unchanged, removed, tabsCount: tabs.length };
+      } finally {
+        setSyncProgress(null);
+      }
+    }
+    return api.syncSheet(source.id);
+  };
+
   const syncOneMutation = useMutation({
-    mutationFn: api.syncSheet,
+    mutationFn: (id) => {
+      const src = sources.find((s) => s.id === id) || { id };
+      return syncSourceSmart(src);
+    },
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['sheets'] });
       queryClient.invalidateQueries({ queryKey: ['rooms'] });
-      toast(`Đồng bộ xong: +${res.added} mới, ${res.updated} cập nhật, ${res.removed} đã hết`);
+      toast(`Đồng bộ xong: +${res.added} mới, ${res.updated} cập nhật, ${res.removed} đã xoá`);
     },
     onError: (err) => {
+      setSyncProgress(null);
       queryClient.invalidateQueries({ queryKey: ['sheets'] });
       toast(err.message, 'error');
     },
   });
 
   const syncAllMutation = useMutation({
-    mutationFn: api.syncAllSheets,
-    onSuccess: () => {
+    mutationFn: async () => {
+      const enabledSources = sources.filter((s) => s.enabled !== 0);
+      let added = 0;
+      let updated = 0;
+      let removed = 0;
+      for (const s of enabledSources) {
+        try {
+          const res = await syncSourceSmart(s);
+          added += Number(res?.added) || 0;
+          updated += Number(res?.updated) || 0;
+          removed += Number(res?.removed) || 0;
+        } catch {
+          // Continue syncing remaining sheets
+        }
+      }
+      return { added, updated, removed };
+    },
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['sheets'] });
       queryClient.invalidateQueries({ queryKey: ['rooms'] });
-      toast('Đã hoàn tất đồng bộ tất cả Google Sheet đang bật');
+      toast(`Đã đồng bộ tất cả Google Sheet (+${res?.added || 0} mới, ${res?.updated || 0} cập nhật)`);
     },
-    onError: (err) => toast(err.message, 'error'),
+    onError: (err) => {
+      setSyncProgress(null);
+      toast(err.message, 'error');
+    },
   });
 
   const deleteMutation = useMutation({
@@ -248,6 +305,21 @@ export default function SheetsPage() {
       </div>
 
       {/* Google Connection Status Banner */}
+      {syncProgress && (
+        <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3.5 flex items-center justify-between gap-3 text-xs sm:text-sm text-emerald-900">
+          <div className="flex items-center gap-2 font-semibold">
+            <RefreshCw className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+            <span>
+              Đang đồng bộ <strong>{syncProgress.sheetName}</strong> — tab {syncProgress.current}/{syncProgress.total}:{' '}
+              <span className="text-emerald-700">{syncProgress.label}</span>
+            </span>
+          </div>
+          <span className="text-xs font-mono bg-white px-2 py-0.5 rounded border border-emerald-200 tabular-nums">
+            {Math.round((syncProgress.current / syncProgress.total) * 100)}%
+          </span>
+        </div>
+      )}
+
       <div
         className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3 ${
           auth.configured

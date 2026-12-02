@@ -23,6 +23,8 @@ import {
   normalizeStatus,
   normalizeRoomType,
   FIELD_SYNONYMS,
+  parseCsvRows,
+  isHtmlErrorResponse,
   fetchSpreadsheetTabs,
   fetchPublicSheetRows,
   extractDriveFolderId,
@@ -589,7 +591,7 @@ async function ensureSchema(db) {
 }
 
 // Strategy 1: Edge Sheet Sync (supports multi-tab workbooks & exact GID row linking)
-async function syncSheetSource(db, sheetId) {
+async function syncSheetSource(db, sheetId, options = {}) {
   const sheet = await db.prepare('SELECT * FROM sheet_sources WHERE id = ?').bind(sheetId).first();
   if (!sheet) throw new Error('Không tìm thấy nguồn bảng hàng');
 
@@ -605,7 +607,9 @@ async function syncSheetSource(db, sheetId) {
   }
 
   // Discover all visible tabs in this Google Spreadsheet
-  let tabs = await fetchSpreadsheetTabs(sheet.spreadsheet_id);
+  let tabs = options.singleTab
+    ? [options.singleTab]
+    : await fetchSpreadsheetTabs(sheet.spreadsheet_id);
   if (!tabs || tabs.length === 0) {
     tabs = [{ name: sheet.sheet_name || 'Sheet1', gid: sheet.sheet_gid || '0' }];
   }
@@ -1056,25 +1060,317 @@ async function syncSheetSource(db, sheetId) {
     }
   }
 
-  // Cleanup stale rooms that were deleted or removed from the Google Sheet (including hidden tabs!)
+  // Cleanup stale rooms that were deleted or removed from the Google Sheet (skip cross-tab pruning when syncing a single tab)
   let removed = 0;
-  const previousRooms = await db.prepare('SELECT id FROM rooms WHERE sheet_source_id = ?').bind(sheet.id).all();
-  for (const prev of previousRooms.results || []) {
-    if (!seenRoomIds.has(prev.id)) {
-      await db.prepare('DELETE FROM images WHERE room_id = ?').bind(prev.id).run();
-      await db.prepare('DELETE FROM rooms WHERE id = ?').bind(prev.id).run();
-      removed++;
+  if (!options.singleTab) {
+    const previousRooms = await db.prepare('SELECT id FROM rooms WHERE sheet_source_id = ?').bind(sheet.id).all();
+    for (const prev of previousRooms.results || []) {
+      if (!seenRoomIds.has(prev.id)) {
+        await db.prepare('DELETE FROM images WHERE room_id = ?').bind(prev.id).run();
+        await db.prepare('DELETE FROM rooms WHERE id = ?').bind(prev.id).run();
+        removed++;
+      }
+    }
+
+    const firstTabGid = tabs[0]?.gid || sheet.sheet_gid || '0';
+    const summaryTabName = tabs.length > 1 ? `${tabs.length} bảng (${tabs.map((t) => t.name).join(', ')})` : (tabs[0]?.name || sheet.sheet_name || 'Sheet1');
+    await db.prepare(
+      "UPDATE sheet_sources SET sheet_name = ?, sheet_gid = ?, header_row = ?, column_map = ?, last_synced_at = datetime('now', 'localtime'), last_error = '' WHERE id = ?"
+    ).bind(summaryTabName.slice(0, 120), firstTabGid, primaryHeaderRow, JSON.stringify(primaryColMap), sheet.id).run();
+    await db.prepare('INSERT INTO sync_logs (sheet_source_id, finished_at, added, updated, removed, error) VALUES (?, datetime("now", "localtime"), ?, ?, ?, "")').bind(sheet.id, added, updated, removed).run();
+  }
+
+  return { added, updated, removed, total: added + updated };
+}
+
+async function fetchPublicSheetRangeRows(spreadsheetId, tabGid, rangeA1) {
+  const url = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/export?format=csv&gid=${encodeURIComponent(tabGid || '0')}&range=${encodeURIComponent(rangeA1)}`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 SaleTroSync/1.0' },
+  });
+  if (!resp.ok) {
+    throw new Error(`Không thể tải tab gid=${tabGid} (${rangeA1}, HTTP ${resp.status}). Hãy đảm bảo Google Sheet đã bật quyền xem công khai.`);
+  }
+  const text = await resp.text();
+  if (!text || isHtmlErrorResponse(text)) {
+    throw new Error(`Google Sheet (gid=${tabGid}) đang bật quyền riêng tư hoặc yêu cầu đăng nhập.`);
+  }
+  return parseCsvRows(text);
+}
+
+async function syncSingleRegionalTab(db, sheet, tabName, tabGid) {
+  const rows = await fetchPublicSheetRangeRows(sheet.spreadsheet_id, tabGid, 'A:H');
+  if (!rows || rows.length < 2) {
+    return { ok: true, tab_name: tabName, tab_gid: tabGid, added: 0, updated: 0, unchanged: 0, removed: 0, total: 0 };
+  }
+
+  const headerNorm = (rows[0] || []).slice(0, 4).map((h) => cleanNormalizeText(h)).join('|');
+  const isRegionalSchema =
+    headerNorm.includes('tinh trang') &&
+    headerNorm.includes('dia chi') &&
+    headerNorm.includes('phong') &&
+    headerNorm.includes('gia');
+
+  if (!isRegionalSchema) {
+    const res = await syncSheetSource(db, sheet.id, { singleTab: { name: tabName, gid: tabGid } });
+    return { ok: true, tab_name: tabName, tab_gid: tabGid, unchanged: 0, ...res };
+  }
+
+  const existingRes = await db
+    .prepare(
+      'SELECT id, sheet_row_key, code, address, street, district, price, area_m2, room_type, status, available_from FROM rooms WHERE sheet_source_id = ? AND sheet_row_key LIKE ?'
+    )
+    .bind(sheet.id, `G${tabGid}:%`)
+    .all();
+
+  const existingMap = new Map();
+  for (const row of existingRes.results || []) {
+    if (row.sheet_row_key) existingMap.set(row.sheet_row_key, row);
+  }
+
+  let added = 0;
+  let updated = 0;
+  let unchanged = 0;
+  const seenKeys = new Set();
+  const updateStmts = [];
+  const newRows = [];
+
+  for (let rIdx = 1; rIdx < rows.length; rIdx++) {
+    const row = rows[rIdx] || [];
+    const rawStatus = String(row[0] ?? '').trim();
+    const rawAddress = String(row[1] ?? '').trim();
+    const rawCode = String(row[2] ?? '').trim();
+    const rawPrice = String(row[3] ?? '').trim();
+    const rawType = String(row[4] ?? '').trim();
+    const rawArea = String(row[5] ?? '').trim();
+    const rawBuilding = String(row[6] ?? '').trim();
+    const rawDistrict = String(row[7] ?? '').trim();
+
+    if (!rawAddress && !rawCode && !rawPrice) continue;
+
+    const price = parsePrice(rawPrice);
+    if (price < 500000 || price > 200000000) continue;
+
+    const sheetRow = rIdx + 1;
+    let status = normalizeStatus(rawStatus);
+    if (!rawStatus && /cuối\s*tháng|sắp\s*trống/i.test(rawCode)) {
+      status = 'sap_trong';
+    }
+
+    const district =
+      tabName === 'Chưa xác định'
+        ? detectDistrict(rawDistrict) || detectDistrict(rawAddress) || detectDistrict(rawBuilding) || 'Chưa xác định'
+        : tabName;
+
+    const code = rawCode.replace(/\s*\n\s*/g, ' ').trim().slice(0, 50) || `P-${sheetRow}`;
+    const address = rawAddress.replace(/\s*\n\s*/g, ' ').trim();
+    const street =
+      rawBuilding && address && !address.toLowerCase().includes(rawBuilding.toLowerCase())
+        ? `${rawBuilding} - ${address}`
+        : rawBuilding || address || tabName;
+
+    const area_m2 = parseAreaM2(rawArea);
+    const room_type = normalizeRoomType(rawType, '', code);
+    const available_from = status === 'trong' || status === 'sap_trong' ? rawStatus.slice(0, 60) : '';
+
+    const sheet_row_key = `G${tabGid}:R${sheetRow}`;
+    const sheet_url = `https://docs.google.com/spreadsheets/d/${sheet.spreadsheet_id}/edit#gid=${tabGid}&range=${sheetRow}:${sheetRow}`;
+    seenKeys.add(sheet_row_key);
+
+    const existing = existingMap.get(sheet_row_key);
+    if (existing) {
+      const sameArea = (existing.area_m2 ?? null) === (area_m2 ?? null);
+      const isSame =
+        existing.status === status &&
+        Number(existing.price) === price &&
+        (existing.available_from || '') === available_from &&
+        (existing.code || '') === code &&
+        (existing.address || '') === address &&
+        (existing.street || '') === street &&
+        (existing.district || '') === district &&
+        (existing.room_type || '') === room_type &&
+        sameArea;
+
+      if (isSame) {
+        unchanged++;
+      } else {
+        updateStmts.push(
+          db
+            .prepare(`
+              UPDATE rooms SET
+                code = ?, address = ?, street = ?, district = ?, price = ?,
+                area_m2 = ?, room_type = ?, status = ?, available_from = ?,
+                sheet_url = ?, updated_at = datetime('now', 'localtime')
+              WHERE id = ?
+            `)
+            .bind(code, address, street, district, price, area_m2, room_type, status, available_from, sheet_url, existing.id)
+        );
+        updated++;
+      }
+    } else {
+      newRows.push({
+        rIdx,
+        sheetRow,
+        rawType,
+        parsed: {
+          code,
+          address,
+          street,
+          district,
+          price,
+          area_m2,
+          room_type,
+          status,
+          available_from,
+          sheet_row_key,
+          sheet_url,
+        },
+      });
     }
   }
 
-  const firstTabGid = tabs[0]?.gid || sheet.sheet_gid || '0';
-  const summaryTabName = tabs.length > 1 ? `${tabs.length} bảng (${tabs.map((t) => t.name).join(', ')})` : (tabs[0]?.name || sheet.sheet_name || 'Sheet1');
-  await db.prepare(
-    "UPDATE sheet_sources SET sheet_name = ?, sheet_gid = ?, header_row = ?, column_map = ?, last_synced_at = datetime('now', 'localtime'), last_error = '' WHERE id = ?"
-  ).bind(summaryTabName.slice(0, 120), firstTabGid, primaryHeaderRow, JSON.stringify(primaryColMap), sheet.id).run();
-  await db.prepare('INSERT INTO sync_logs (sheet_source_id, finished_at, added, updated, removed, error) VALUES (?, datetime("now", "localtime"), ?, ?, ?, "")').bind(sheet.id, added, updated, removed).run();
+  const insertStmts = [];
+  if (newRows.length > 0) {
+    let mtRows = [];
+    try {
+      mtRows = await fetchPublicSheetRangeRows(sheet.spreadsheet_id, tabGid, 'M:T');
+    } catch {}
 
-  return { added, updated, removed, total: added + updated };
+    const landlordMap = new Map();
+    if (mtRows.length > 0) {
+      const existingLandlords = await db.prepare('SELECT id, name FROM landlords').all();
+      for (const l of existingLandlords.results || []) {
+        landlordMap.set(String(l.name || '').trim().toLowerCase(), l.id);
+      }
+
+      const missingLandlords = [];
+      for (const nr of newRows) {
+        const mt = mtRows[nr.rIdx] || [];
+        const lName = String(mt[5] ?? '').trim();
+        const lPhone = String(mt[6] ?? '').replace(/\s*\n\s*/g, ' / ').trim().slice(0, 100);
+        const lCode = String(mt[4] ?? '').trim();
+        if (lName) {
+          const k = lName.toLowerCase();
+          if (!landlordMap.has(k)) {
+            missingLandlords.push({ key: k, name: lName, phone: lPhone, note: lCode ? `Mã ${lCode}` : '' });
+            landlordMap.set(k, -1);
+          }
+        }
+      }
+
+      for (let i = 0; i < missingLandlords.length; i += 40) {
+        const chunk = missingLandlords.slice(i, i + 40);
+        await db.batch(
+          chunk.map((l) =>
+            db.prepare('INSERT INTO landlords (name, phone, zalo, note) VALUES (?, ?, ?, ?)').bind(l.name, l.phone, l.phone, l.note)
+          )
+        );
+      }
+      if (missingLandlords.length > 0) {
+        const refreshed = await db.prepare('SELECT id, name FROM landlords').all();
+        for (const l of refreshed.results || []) {
+          landlordMap.set(String(l.name || '').trim().toLowerCase(), l.id);
+        }
+      }
+    }
+
+    for (const nr of newRows) {
+      const mt = mtRows[nr.rIdx] || [];
+      const rawAmenities = String(mt[0] ?? '').trim();
+      const rawServices = String(mt[1] ?? '').trim();
+      const rawPayment = String(mt[2] ?? '').trim();
+      const rawNote = String(mt[3] ?? '').trim();
+      const lCode = String(mt[4] ?? '').trim();
+      const lName = String(mt[5] ?? '').trim();
+      const lPhone = String(mt[6] ?? '').replace(/\s*\n\s*/g, ' / ').trim();
+      const policy = String(mt[7] ?? '').trim();
+
+      const p = nr.parsed;
+      const deposit = parseDeposit(rawPayment, p.price);
+      const room_type = normalizeRoomType(nr.rawType, rawNote, p.code);
+      const amenities = extractUtilitiesAndAmenities(`${rawAmenities} ${nr.rawType}`, rawAmenities);
+      const { electric, water } = extractElectricAndWater(`${rawServices}\n${rawNote}`);
+      const description = [nr.rawType, rawServices, rawPayment ? `Thanh toán: ${rawPayment}` : '', rawNote]
+        .filter(Boolean)
+        .join('\n');
+      const private_note = [
+        lCode ? `Mã: ${lCode}` : '',
+        lName ? `Chủ nhà: ${lName}` : '',
+        lPhone ? `SĐT: ${lPhone}` : '',
+        policy ? `Chính sách: ${policy.replace(/\s*\n\s*/g, ' | ')}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      const landlordId = lName ? (landlordMap.get(lName.toLowerCase()) ?? null) : null;
+
+      insertStmts.push(
+        db
+          .prepare(`
+            INSERT INTO rooms (
+              landlord_id, code, address, street, district, price, deposit,
+              area_m2, room_type, amenities, electric_price, water_price,
+              status, available_from, description, private_note, source,
+              sheet_source_id, sheet_row_key, sheet_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sheet', ?, ?, ?)
+          `)
+          .bind(
+            landlordId > 0 ? landlordId : null,
+            p.code,
+            p.address,
+            p.street,
+            p.district,
+            p.price,
+            deposit,
+            p.area_m2,
+            room_type,
+            amenities,
+            electric,
+            water,
+            p.status,
+            p.available_from,
+            description,
+            private_note,
+            sheet.id,
+            p.sheet_row_key,
+            p.sheet_url
+          )
+      );
+      added++;
+    }
+  }
+
+  for (let i = 0; i < updateStmts.length; i += 80) {
+    await db.batch(updateStmts.slice(i, i + 80));
+  }
+  for (let i = 0; i < insertStmts.length; i += 80) {
+    await db.batch(insertStmts.slice(i, i + 80));
+  }
+
+  let removed = 0;
+  if (seenKeys.size > 0) {
+    const staleIds = [];
+    for (const [k, row] of existingMap.entries()) {
+      if (!seenKeys.has(k)) staleIds.push(row.id);
+    }
+    for (let i = 0; i < staleIds.length; i += 80) {
+      const chunk = staleIds.slice(i, i + 80);
+      const ph = chunk.map(() => '?').join(',');
+      await db.prepare(`DELETE FROM images WHERE room_id IN (${ph})`).bind(...chunk).run();
+      await db.prepare(`DELETE FROM rooms WHERE id IN (${ph})`).bind(...chunk).run();
+      removed += chunk.length;
+    }
+  }
+
+  return {
+    ok: true,
+    tab_name: tabName,
+    tab_gid: tabGid,
+    added,
+    updated,
+    unchanged,
+    removed,
+    total: added + updated + unchanged,
+  };
 }
 
 // Generate RFC 4180 compliant CSV string for customers
@@ -3242,7 +3538,35 @@ export async function onRequest(context) {
 
       const sheetId = Number(idOrSub);
       if (sheetId) {
+        if (action === 'tabs' && request.method === 'GET') {
+          const sheet = await db.prepare('SELECT id, spreadsheet_id, sheet_name, sheet_gid FROM sheet_sources WHERE id = ?').bind(sheetId).first();
+          if (!sheet) return errorResponse('Không tìm thấy nguồn bảng hàng', 404);
+          let tabs = await fetchSpreadsheetTabs(sheet.spreadsheet_id);
+          tabs = (tabs || []).filter((t) => !/^(?:tổng\s*quan|nguồn|không\s*đọc\s*được)$/i.test(String(t.name || '').trim()));
+          if (tabs.length === 0) {
+            tabs = [{ name: sheet.sheet_name || 'Sheet1', gid: sheet.sheet_gid || '0' }];
+          }
+          return jsonResponse({ ok: true, id: sheetId, spreadsheet_id: sheet.spreadsheet_id, tabs });
+        }
         if (action === 'sync' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          if (body.finalize) {
+            await db
+              .prepare("UPDATE sheet_sources SET last_synced_at = datetime('now', 'localtime'), last_error = '' WHERE id = ?")
+              .bind(sheetId)
+              .run();
+            await db
+              .prepare('INSERT INTO sync_logs (sheet_source_id, finished_at, added, updated, removed, error) VALUES (?, datetime("now", "localtime"), ?, ?, ?, "")')
+              .bind(sheetId, Number(body.added) || 0, Number(body.updated) || 0, Number(body.removed) || 0)
+              .run();
+            return jsonResponse({ ok: true, finalized: true });
+          }
+          if (body.tab_gid !== undefined && body.tab_gid !== null && String(body.tab_gid) !== '') {
+            const sheet = await db.prepare('SELECT * FROM sheet_sources WHERE id = ?').bind(sheetId).first();
+            if (!sheet) return errorResponse('Không tìm thấy nguồn bảng hàng', 404);
+            const res = await syncSingleRegionalTab(db, sheet, String(body.tab_name || 'Sheet1'), String(body.tab_gid));
+            return jsonResponse(res);
+          }
           const res = await syncSheetSource(db, sheetId);
           return jsonResponse({ ok: true, ...res });
         }

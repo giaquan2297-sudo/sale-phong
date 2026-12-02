@@ -105,7 +105,12 @@ export const api = {
   updateSheet: (id, payload) =>
     request(`/api/sheets/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteSheet: (id) => request(`/api/sheets/${id}`, { method: 'DELETE' }),
-  syncSheet: (id) => request(`/api/sheets/${id}/sync`, { method: 'POST' }),
+  getSheetTabs: (id) => request(`/api/sheets/${id}/tabs`),
+  syncSheet: (id, payload) =>
+    request(
+      `/api/sheets/${id}/sync`,
+      payload ? { method: 'POST', body: JSON.stringify(payload) } : { method: 'POST' }
+    ),
   syncAllSheets: () => request('/api/sheets/sync-all', { method: 'POST' }),
 
   // Customers & Sends
