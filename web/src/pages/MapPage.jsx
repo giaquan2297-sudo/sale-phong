@@ -65,18 +65,18 @@ const RADIUS_OPTIONS = [
 ];
 
 const TILE_LAYERS = {
-  voyager: {
-    id: 'voyager',
-    label: 'Bản đồ',
-    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-    attribution: '&copy; OpenStreetMap &copy; CARTO',
-    maxZoom: 19,
-  },
   osm: {
     id: 'osm',
-    label: 'Đường phố',
+    label: 'Bản đồ',
     url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
     attribution: '&copy; OpenStreetMap',
+    maxZoom: 19,
+  },
+  esri_street: {
+    id: 'esri_street',
+    label: 'Đường phố',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+    attribution: '&copy; Esri',
     maxZoom: 19,
   },
   satellite: {
@@ -130,7 +130,7 @@ export default function MapPage() {
   const [selectedLandmarkId, setSelectedLandmarkId] = useState(initialLandmarkId);
   const [customAnchor, setCustomAnchor] = useState(null); // { lat, lng, label }
   const [radiusKm, setRadiusKm] = useState('2');
-  const [tileMode, setTileMode] = useState('voyager');
+  const [tileMode, setTileMode] = useState('osm');
   const [showSidebar, setShowSidebar] = useState(true);
   const [mobileTab, setMobileTab] = useState('map'); // 'map' | 'list'
   const [isPickAnchorMode, setIsPickAnchorMode] = useState(false);
@@ -323,7 +323,7 @@ export default function MapPage() {
 
     L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-    const tileCfg = TILE_LAYERS.voyager;
+    const tileCfg = TILE_LAYERS.osm;
     tileLayerRef.current = L.tileLayer(tileCfg.url, {
       attribution: tileCfg.attribution,
       maxZoom: tileCfg.maxZoom,
@@ -383,7 +383,7 @@ export default function MapPage() {
     if (tileLayerRef.current) {
       map.removeLayer(tileLayerRef.current);
     }
-    const cfg = TILE_LAYERS[tileMode] || TILE_LAYERS.voyager;
+    const cfg = TILE_LAYERS[tileMode] || TILE_LAYERS.osm;
     tileLayerRef.current = L.tileLayer(cfg.url, {
       attribution: cfg.attribution,
       maxZoom: cfg.maxZoom,
