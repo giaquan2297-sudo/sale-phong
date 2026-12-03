@@ -945,17 +945,15 @@ export async function shareMessageAndImagesNative({
 }
 
 /**
- * Probe the local Sale Trọ daemon on 127.0.0.1:3000 (or same-origin on localhost)
- * to check if native multi-file OS clipboard copying is available. Never throws.
+ * Probe the Mac Clipboard helper on 127.0.0.1:4199 to check if native multi-file
+ * OS clipboard copying is available. Never throws.
  */
 export async function probeLocalClipboardBridge(timeoutMs = 900) {
   if (typeof window === 'undefined' || typeof fetch !== 'function') {
     return { available: false, baseUrl: '', platform: '' };
   }
 
-  const isLocalHost =
-    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-  const baseUrl = isLocalHost ? '' : 'http://127.0.0.1:3000';
+  const baseUrl = 'http://127.0.0.1:4199';
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -972,7 +970,7 @@ export async function probeLocalClipboardBridge(timeoutMs = 900) {
       return { available: true, baseUrl, platform: data.platform || '' };
     }
   } catch {
-    // Local daemon unreachable
+    // Mac clipboard helper unreachable
   } finally {
     clearTimeout(timer);
   }
@@ -981,11 +979,11 @@ export async function probeLocalClipboardBridge(timeoutMs = 900) {
 }
 
 /**
- * Copy multiple separate full-resolution image files to OS clipboard via the local Sale Trọ bridge.
+ * Copy multiple separate full-resolution image files to OS clipboard via the Mac Clipboard helper.
  */
 export async function copyMultipleImagesViaLocalBridge(
   images = [],
-  baseUrl = 'http://127.0.0.1:3000',
+  baseUrl = 'http://127.0.0.1:4199',
   timeoutMs = 25000
 ) {
   if (!Array.isArray(images) || images.length === 0) {

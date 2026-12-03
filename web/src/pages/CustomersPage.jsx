@@ -671,7 +671,7 @@ export default function CustomersPage() {
                               <span>🎓 {c.university}</span>
                             </span>
                           )}
-                          {c.source === 'web_form' && (
+                          {(c.source === 'web_form' || c.source === 'public_form') && (
                             <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
                               🌐 Web
                             </span>
@@ -784,7 +784,7 @@ export default function CustomersPage() {
                         <span>🎓 {activeCustomer.university}</span>
                       </span>
                     )}
-                    {activeCustomer.source === 'web_form' && (
+                    {(activeCustomer.source === 'web_form' || activeCustomer.source === 'public_form') && (
                       <span className="text-[11px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
                         🌐 Web Form
                       </span>

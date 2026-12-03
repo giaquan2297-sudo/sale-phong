@@ -514,7 +514,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
           (done, total) => setDownloadProgress({ done, total })
         );
         if (dlRes.downloaded > 0) {
-          const msg = `Trình duyệt web không cho copy nhiều file ảnh rời — đã tự tải ${dlRes.downloaded} ảnh gốc riêng về máy (kéo thả vào Zalo PC), hoặc chạy máy chủ Sale Trọ trên Mac để copy 1 phát!`;
+          const msg = `Trình duyệt web không cho copy nhiều file ảnh rời — đã tự tải ${dlRes.downloaded} ảnh gốc riêng về máy (kéo thả vào Zalo PC), hoặc bật tiện ích Mac Clipboard để copy 1 phát!`;
           setLastCopyFeedback(msg);
           toast(msg);
         } else {
@@ -625,20 +625,6 @@ export default function ZaloSendModal({ rooms, onClose }) {
     }
   };
 
-  const handleOpenFolder = async (roomId) => {
-    try {
-      const res = await api.openRoomFolder(roomId);
-      if (res.downloaded > 0) {
-        queryClient.invalidateQueries({ queryKey: ['rooms'] });
-        toast(`Đã tải ${res.downloaded} ảnh từ Sheet và mở thư mục ảnh`);
-      } else {
-        toast('Đã mở thư mục ảnh trên máy để kéo thả vào Zalo PC');
-      }
-    } catch (err) {
-      toast(err.message, 'error');
-    }
-  };
-
   const toggleImageSelected = (imgId) => {
     setSelectedImageIds((prev) =>
       prev.includes(imgId) ? prev.filter((id) => id !== imgId) : [...prev, imgId]
@@ -715,9 +701,6 @@ export default function ZaloSendModal({ rooms, onClose }) {
     createCustomerMutation.mutate(newCustomer);
   };
 
-  const isLocalHost =
-    typeof window !== 'undefined' &&
-    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
   const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   return (
@@ -1046,9 +1029,9 @@ export default function ZaloSendModal({ rooms, onClose }) {
                       Mac Clipboard sẵn sàng — dán 1 phát ra đủ {selectedImages.length} ảnh rời
                     </span>
                   </span>
-                ) : !canNativeShare ? (
+                  ) : !canNativeShare ? (
                   <span className="text-[11px] text-slate-500">
-                    Mở trên Safari/iPhone hoặc bật Sale Trọ trên Mac để dán 1 phát nhiều ảnh rời
+                    Mở trên Safari/iPhone hoặc bật tiện ích Mac Clipboard để dán 1 phát nhiều ảnh rời
                   </span>
                 ) : null}
               </div>
@@ -1116,7 +1099,7 @@ export default function ZaloSendModal({ rooms, onClose }) {
                   <span>
                     Bấm <strong>&ldquo;Copy chữ&rdquo;</strong> để dán nội dung; bấm{' '}
                     <strong>&ldquo;Copy tất cả ảnh riêng&rdquo;</strong> để chia sẻ / tải đủ{' '}
-                    {selectedImages.length} ảnh gốc tách rời (bật Sale Trọ local trên Mac để dán
+                    {selectedImages.length} ảnh gốc tách rời (bật tiện ích Mac Clipboard trên Mac để dán
                     Cmd+V 1 phát nhiều ảnh).
                   </span>
                 )}
@@ -1298,16 +1281,6 @@ export default function ZaloSendModal({ rooms, onClose }) {
                             <span>Drive ảnh</span>
                             <ExternalLink className="w-3 h-3 opacity-70" />
                           </a>
-                        )}
-                        {isLocalHost && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenFolder(room.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
-                          >
-                            <FolderOpen className="w-3.5 h-3.5 text-[#0D6E6E]" />
-                            <span>Thư mục</span>
-                          </button>
                         )}
                       </div>
                     </div>

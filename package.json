@@ -15,6 +15,8 @@
     "tunnel:localtunnel": "npx localtunnel --port 3000",
     "autostart:on": "bash ./scripts/setup-autostart.sh",
     "autostart:off": "bash ./scripts/uninstall-autostart.sh",
+    "clipboard:on": "bash ./scripts/setup-clipboard-helper.sh",
+    "clipboard:off": "bash ./scripts/uninstall-clipboard-helper.sh",
     "seed": "node server/seed.js",
     "test": "node --test server/tests/*.test.js"
   },

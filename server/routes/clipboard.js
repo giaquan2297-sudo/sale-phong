@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import path from 'node:path';
-import db from '../db.js';
+import db, { IMAGES_DIR } from '../db.js';
 import {
   copyFilesToOsClipboard,
   materializeImagesForClipboard,
@@ -65,7 +65,10 @@ export function createClipboardRouter({
     }
 
     try {
-      const { filePaths, failedCount } = await materializeFn(images, { db: database });
+      const { filePaths, failedCount } = await materializeFn(images, {
+        db: database,
+        imagesDir: IMAGES_DIR,
+      });
       await copyFilesFn(filePaths);
       return res.json({
         ok: true,

@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import db, { IMAGES_DIR } from '../db.js';
 
 const execFileAsync = promisify(nodeExecFile);
 
@@ -67,10 +66,10 @@ function isUnderRoot(resolvedPath, rootDir) {
 }
 
 /**
- * Resolve an image's local disk path strictly within IMAGES_DIR (rejects path traversal).
+ * Resolve an image's local disk path strictly within imagesDir (rejects path traversal).
  */
-export function resolveSafeLocalImagePath(image, database = db, imagesDir = IMAGES_DIR) {
-  if (!image) return '';
+export function resolveSafeLocalImagePath(image, database = null, imagesDir = '') {
+  if (!image || !imagesDir) return '';
 
   const candidates = [];
 
@@ -248,10 +247,10 @@ async function mapWithConcurrency(items, concurrency, worker) {
 export async function materializeImagesForClipboard(
   images = [],
   {
-    db: database = db,
+    db: database = null,
     fetchImpl = fetch,
     cacheRoot = path.join(os.tmpdir(), 'sale-tro-clipboard'),
-    imagesDir = IMAGES_DIR,
+    imagesDir = '',
   } = {}
 ) {
   if (!Array.isArray(images) || images.length === 0) {
